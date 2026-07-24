@@ -3714,7 +3714,10 @@ WalSndShmemInit(void)
 		MemSet(WalSndCtl, 0, WalSndShmemSize());
 
 		for (i = 0; i < NUM_SYNC_REP_WAIT_MODE; i++)
-			dlist_init(&(WalSndCtl->SyncRepQueue[i]));
+		{
+			pg_atomic_init_u64(&WalSndCtl->lsn[i], InvalidXLogRecPtr);
+			ConditionVariableInit(&WalSndCtl->syncRepCV[i]);
+		}
 
 		for (i = 0; i < max_wal_senders; i++)
 		{

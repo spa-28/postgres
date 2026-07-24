@@ -29,7 +29,6 @@
 /* syncRepState */
 #define SYNC_REP_NOT_WAITING		0
 #define SYNC_REP_WAITING			1
-#define SYNC_REP_WAIT_COMPLETE		2
 
 /* syncrep_method of SyncRepConfigData */
 #define SYNC_REP_PRIORITY		0
