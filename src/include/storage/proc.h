@@ -260,8 +260,9 @@ struct PGPROC
 
 	/*
 	 * Info to allow us to wait for synchronous replication, if needed.
-	 * waitLSN is InvalidXLogRecPtr if not waiting; set only by user backend.
-	 * syncRepState must not be touched except by owning process or WALSender.
+	 * waitLSN is InvalidXLogRecPtr if not waiting; set only by the owning
+	 * backend (diagnostic; not read by the walsender).  syncRepState is
+	 * touched only by the owning backend.
 	 */
 	XLogRecPtr	waitLSN;		/* waiting for this LSN or higher */
 	int			syncRepState;	/* wait state for sync rep */

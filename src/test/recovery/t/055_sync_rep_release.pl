@@ -3,9 +3,13 @@
 
 # Test the synchronous-replication wait/release path (condition-variable based,
 # see src/backend/replication/syncrep.c): that a committing backend is released
-# when a sync standby acknowledges it, and that a backend blocked because no
-# sync standby is available is released when one takes over.  This complements
-# 007_sync_rep.pl, which only checks pg_stat_replication sync_state transitions.
+# when a sync standby acknowledges it; that a backend blocked because no sync
+# standby is available is released when one takes over; that a blocked waiter is
+# released promptly by pg_cancel_backend()/pg_terminate_backend() (and emits the
+# expected warnings), with the already-committed transaction preserved; and that
+# a blocked waiter is released when synchronous replication is disabled.  This
+# complements 007_sync_rep.pl, which only checks pg_stat_replication sync_state
+# transitions.
 use strict;
 use warnings FATAL => 'all';
 
@@ -95,5 +99,106 @@ $primary->wait_for_catchup('standby2');
 $bg->query_until(qr/waiter_done/, '');
 pass('blocked backend released when a standby took over and acked');
 $bg->quit;
+
+# ---------------------------------------------------------------------------
+# Test 4: pg_cancel_backend() must release a waiter blocked because no sync
+# standby is connected.  This is the regression the explicit WaitLatch() loop
+# guards against: ConditionVariableSleep() swallows the cancel while interrupts
+# are held, so the waiter would hang indefinitely otherwise.
+# ---------------------------------------------------------------------------
+# No sync standby is connected now (standby2 was the last one): commits block.
+$standby2->stop;
+
+my $bg_cancel = $primary->background_psql('postgres', on_error_stop => 1);
+$bg_cancel->query_until(
+	qr/cancel_waiter_started/,
+	q{
+\echo cancel_waiter_started
+INSERT INTO sr_test VALUES (777);
+\echo cancel_waiter_done
+});
+$primary->wait_for_event('client backend', 'SyncRep');
+
+my $cancel_pid = $primary->safe_psql('postgres',
+	"SELECT pid FROM pg_stat_activity WHERE wait_event = 'SyncRep' LIMIT 1;");
+
+# Remember the log position so the warning check only sees new lines.
+my $log_offset = -s $primary->logfile;
+$primary->safe_psql('postgres', "SELECT pg_cancel_backend($cancel_pid);");
+
+# The cancel releases the wait (the INSERT was already committed locally, so
+# it returns) and the marker appears promptly.
+ok($bg_cancel->query_until(qr/cancel_waiter_done/, ''),
+	'pg_cancel_backend releases a SyncRep waiter promptly');
+ok( $primary->log_contains(
+		qr/canceling wait for synchronous replication due to user request/,
+		$log_offset),
+	'pg_cancel_backend emitted the expected sync-rep cancel warning');
+$bg_cancel->quit;
+
+# ---------------------------------------------------------------------------
+# Test 5: pg_terminate_backend() must release a waiter and tear it down
+# promptly (the ProcDiePending path), with the already-committed transaction
+# preserved locally.
+# ---------------------------------------------------------------------------
+my $bg_term = $primary->background_psql('postgres', on_error_stop => 1);
+$bg_term->query_until(
+	qr/term_waiter_started/,
+	q{
+\echo term_waiter_started
+INSERT INTO sr_test VALUES (888);
+\echo term_waiter_done
+});
+$primary->wait_for_event('client backend', 'SyncRep');
+
+my $term_pid = $primary->safe_psql('postgres',
+	"SELECT pid FROM pg_stat_activity WHERE wait_event = 'SyncRep' LIMIT 1;");
+
+$log_offset = -s $primary->logfile;
+$primary->safe_psql('postgres', "SELECT pg_terminate_backend($term_pid);");
+
+# Terminate sets ProcDiePending; the wait is released and the backend exits.
+$primary->poll_query_until(
+	'postgres',
+	"SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $term_pid);")
+  or die "terminated SyncRep waiter did not exit";
+ok( $primary->log_contains(
+		qr/canceling the wait for synchronous replication and terminating connection due to administrator command/,
+		$log_offset),
+	'pg_terminate_backend emitted the expected sync-rep terminate warning');
+pass('pg_terminate_backend releases and tears down a SyncRep waiter');
+
+# The transaction was already committed locally before the wait, so it must be
+# visible to a fresh session despite the terminate.
+is($primary->safe_psql('postgres',
+	"SELECT count(*) FROM sr_test WHERE a = 888;"),
+	'1', 'terminated waiter had already committed locally');
+
+# ---------------------------------------------------------------------------
+# Test 6: a waiter blocked while no sync standby is connected is released when
+# synchronous replication is disabled outright.  The checkpointer clears
+# SYNC_STANDBY_DEFINED and broadcasts the per-mode condition variables, and the
+# waiter notices the cleared status on its next recheck.  Covers the
+# disable-during-wait release path.
+# ---------------------------------------------------------------------------
+my $bg_disable = $primary->background_psql('postgres', on_error_stop => 1);
+$bg_disable->query_until(
+	qr/disable_waiter_started/,
+	q{
+\echo disable_waiter_started
+INSERT INTO sr_test VALUES (666);
+\echo disable_waiter_done
+});
+$primary->wait_for_event('client backend', 'SyncRep');
+
+# Disable sync rep; the checkpointer flips the status and broadcasts the CV,
+# which must release the blocked waiter.
+$primary->safe_psql('postgres',
+	"ALTER SYSTEM SET synchronous_standby_names = '';");
+$primary->reload;
+
+ok($bg_disable->query_until(qr/disable_waiter_done/, ''),
+	'blocked waiter released when synchronous replication is disabled');
+$bg_disable->quit;
 
 done_testing();

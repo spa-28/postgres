@@ -126,12 +126,16 @@ static int	cmp_lsn(const void *a, const void *b);
 /*
  * Wait for synchronous replication, if requested by user.
  *
- * A backend publishes the LSN it waits for in MyProc->waitLSN, sets its state
- * to SYNC_REP_WAITING, and sleeps on the per-mode condition variable.  A
- * walsender that advances the synced position (WalSndCtl->lsn[mode]) broadcasts
- * the condition variable; each woken backend rechecks whether its LSN has been
- * reached and, if so, resets its state to SYNC_REP_NOT_WAITING.  There is no
- * shared wait queue and no SyncRepLock acquire on this path.
+ * A backend that must wait sets its state to SYNC_REP_WAITING and sleeps until
+ * the synced position (WalSndCtl->lsn[mode]) reaches its LSN.  A walsender
+ * advances that position atomically and broadcasts the per-mode condition
+ * variable; the broadcast sets this backend's latch, and on each wakeup the
+ * backend rechecks whether its LSN has been reached.  There is no shared wait
+ * queue and no SyncRepLock acquire on this path.
+ *
+ * Because this runs with interrupts held during commit, the wait loop drives
+ * an explicit WaitLatch() (not ConditionVariableSleep()); see the detailed
+ * comment above the loop.
  *
  * 'lsn' represents the LSN to wait for.  'commit' indicates whether this LSN
  * represents a commit record.  If it doesn't, then we wait only for the WAL
@@ -204,17 +208,16 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 	}
 
 	/*
-	 * Publish the LSN we wait for, then sleep on the per-mode condition
-	 * variable.  Unlike the former queue-based design we do NOT take
-	 * SyncRepLock here: the waitLSN we publish in MyProc plus the atomic
-	 * WalSndCtl->lsn[mode] are sufficient for a walsender to release us via
-	 * ConditionVariableBroadcast().  Dropping this per-commit exclusive lock
-	 * acquire removes the LWLock/SyncRep contention seen under high commit
-	 * concurrency.
+	 * Mark ourselves as waiting.  Unlike the former queue-based design we do
+	 * NOT take SyncRepLock here, and the walsender no longer reads these
+	 * fields: it advances WalSndCtl->lsn[mode] atomically and broadcasts the
+	 * per-mode condition variable, and each waiter rechecks its own LSN.
+	 * waitLSN/syncRepState are therefore owned solely by this backend (the
+	 * latter is consulted by SyncRepCleanupAtProcExit()); waitLSN is kept only
+	 * as a diagnostic.  No barrier is required to publish them.
 	 */
 	MyProc->waitLSN = lsn;
 	MyProc->syncRepState = SYNC_REP_WAITING;
-	pg_write_barrier();			/* publish waitLSN/state before rechecking lsn */
 
 	/* Alter ps display to show waiting for sync rep. */
 	if (update_process_title)
@@ -227,23 +230,35 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 	}
 
 	/*
-	 * Wait for the synced position to reach our LSN.  Register for sleep
-	 * before the recheck so a walsender broadcast that races with our
-	 * registration cannot be lost: standard condition-variable pattern (see
-	 * also WalBackendFlushAcquireOrWait() in xlog.c).  We keep explicit
-	 * ProcDiePending / QueryCancelPending checks rather than relying on
-	 * CHECK_FOR_INTERRUPTS -- which is a no-op here because interrupts are
-	 * held -- for the same reason as before: the transaction is already
-	 * committed locally, so we must not ERROR/FATAL, only cancel the wait.
+	 * Wait for the synced position to reach our LSN.
 	 *
-	 * ConditionVariableSleep() waits with WL_EXIT_ON_PM_DEATH, so postmaster
-	 * death ends the wait by process exit (the commit record is already
-	 * durable locally).
+	 * We cannot use ConditionVariableSleep() here.  This routine runs with
+	 * interrupts held (InterruptHoldoffCount > 0), and ConditionVariableSleep()
+	 * calls CHECK_FOR_INTERRUPTS() internally, which is a no-op while
+	 * interrupts are held.  A cancel/terminate signal would set our latch, but
+	 * ConditionVariableSleep()'s internal loop would just reset it and sleep
+	 * again, so pg_cancel_backend()/pg_terminate_backend() could leave us
+	 * waiting indefinitely.  We therefore drive an explicit WaitLatch() loop:
+	 * the CV is used only to deliver wakeups (a walsender broadcast sets our
+	 * latch), and each wakeup returns here so the predicate and the
+	 * cancel/terminate flags are re-evaluated.
+	 *
+	 * Lost-wakeup avoidance: we (re-)register on the CV before re-checking the
+	 * predicate, because ConditionVariableBroadcast() removes us from the wait
+	 * list.  Registering first and then reading lsn[mode] means a broadcast
+	 * that races with us is observed either as a covered LSN or as a latch
+	 * wakeup.  The latch is reset before the predicate check, in the usual way.
 	 */
-	ConditionVariablePrepareToSleep(&WalSndCtl->syncRepCV[mode]);
-
 	for (;;)
 	{
+		int			rc;
+
+		/* (Re-)enter the CV wait list before re-checking the predicate. */
+		ConditionVariablePrepareToSleep(&WalSndCtl->syncRepCV[mode]);
+
+		/* Reset latch before testing state. */
+		ResetLatch(MyLatch);
+
 		/* Has the synced position reached (or passed) our LSN? */
 		if (lsn <= pg_atomic_read_u64(&WalSndCtl->lsn[mode]))
 			break;
@@ -294,18 +309,29 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 			break;
 		}
 
-		ConditionVariableSleep(&WalSndCtl->syncRepCV[mode], WAIT_EVENT_SYNC_REP);
+		/*
+		 * Sleep on our own latch.  Use WL_POSTMASTER_DEATH rather than
+		 * WL_EXIT_ON_PM_DEATH so that, if the postmaster dies, we set
+		 * ProcDiePending and let the normal commit-cleanup path run, matching
+		 * the pre-existing behavior, instead of exiting from inside the wait.
+		 */
+		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_POSTMASTER_DEATH, -1,
+					   WAIT_EVENT_SYNC_REP);
+		if (rc & WL_POSTMASTER_DEATH)
+		{
+			ProcDiePending = true;
+			whereToSendOutput = DestNone;
+			break;
+		}
 	}
 
 	ConditionVariableCancelSleep();
 
 	/*
 	 * Clean up state.  No SyncRepLock is needed: we are not on any shared
-	 * queue, and a walsender ignores a backend whose syncRepState is
-	 * SYNC_REP_NOT_WAITING.  The read barrier pairs with the walsender's
-	 * broadcast path.
+	 * queue, and these fields are owned solely by this backend, so no barrier
+	 * is required.
 	 */
-	pg_read_barrier();
 	MyProc->syncRepState = SYNC_REP_NOT_WAITING;
 	MyProc->waitLSN = InvalidXLogRecPtr;
 

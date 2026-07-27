@@ -86,14 +86,14 @@ typedef struct
 {
 	/*
 	 * Condition variables that synchronous-replication waiters sleep on, one
-	 * per wait mode.  A waiting backend publishes its waitLSN in its PGPROC
-	 * and sleeps here; a walsender advances lsn[mode] (below) and broadcasts.
-	 * Each woken waiter rechecks waitLSN against lsn[mode] and completes
-	 * itself, so no shared mutable queue -- and therefore no SyncRepLock
-	 * acquire -- is needed on the hot per-commit wait path.  This replaces the
-	 * former ordered wait queue, and removes the per-commit contention on
-	 * SyncRepLock that arose when every committer exclusively locked the
-	 * queue to insert itself.
+	 * per wait mode.  A waiting backend drives its own WaitLatch() loop on its
+	 * latch (see SyncRepWaitForLSN()); a walsender advances lsn[mode] (below)
+	 * and broadcasts, which sets each waiter's latch.  Each woken waiter
+	 * rechecks its LSN against lsn[mode] and completes itself, so no shared
+	 * mutable queue -- and therefore no SyncRepLock acquire -- is needed on
+	 * the hot per-commit wait path.  This replaces the former ordered wait
+	 * queue, and removes the per-commit contention on SyncRepLock that arose
+	 * when every committer exclusively locked the queue to insert itself.
 	 */
 	ConditionVariable syncRepCV[NUM_SYNC_REP_WAIT_MODE];
 
