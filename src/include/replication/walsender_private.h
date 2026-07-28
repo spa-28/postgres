@@ -82,6 +82,19 @@ typedef struct WalSnd
 extern PGDLLIMPORT WalSnd *MyWalSnd;
 
 /* There is one WalSndCtl struct for the whole database cluster */
+typedef struct SyncRepShard
+{
+	/*
+	 * One shard of a sharded sync-rep wait queue (syncrep_wakeup_method=
+	 * sharded, see syncrep_wakeup_redesign.md, Design A).  Waiters are kept in
+	 * "queue" ordered by waitLSN ascending under "lock"; minLSN lets a walsender
+	 * skip the whole shard in O(1) when even its lowest waiter is not covered.
+	 */
+	slock_t		lock;
+	dlist_head	queue;			/* PGPROC.syncRepLinks, ordered by waitLSN */
+	pg_atomic_uint64 minLSN;	/* min waitLSN present; UINT64_MAX if empty */
+} SyncRepShard;
+
 typedef struct
 {
 	/*
@@ -103,6 +116,14 @@ typedef struct
 	 * waiting backends to decide whether their waitLSN has been reached.
 	 */
 	pg_atomic_uint64 lsn[NUM_SYNC_REP_WAIT_MODE];
+
+	/*
+	 * Sharded wait queues for syncrep_wakeup_method=sharded (Design A): one
+	 * shard array per wait mode, sharded by backend slot.  A walsender pops the
+	 * covered prefix of each shard and SetLatch()es only those waiters, instead
+	 * of broadcasting.  Unused by the broadcast method.
+	 */
+	SyncRepShard syncRepShard[NUM_SYNC_REP_WAIT_MODE][SYNCREP_WAKEUP_SHARDS];
 
 	/*
 	 * Status of data related to the synchronous standbys.  Waiting backends

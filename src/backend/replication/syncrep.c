@@ -76,6 +76,7 @@
 
 #include "access/xact.h"
 #include "common/int.h"
+#include "lib/ilist.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "replication/syncrep.h"
@@ -122,26 +123,152 @@ static int	cmp_lsn(const void *a, const void *b);
 
 static void SyncRepWakeupPublish(int mode, XLogRecPtr lsn);
 static void SyncRepWakeupRelease(int mode, XLogRecPtr synced_lsn);
+static void SyncRepWakeupCancel(void);
 
 /*
- * Wakeup-mechanism dispatchers.  The waiter registers itself before the
- * predicate recheck (Publish), and the walsender wakes covered waiters after
- * advancing lsn[mode] (Release).  Only the broadcast method is implemented
- * today; the targeted methods (sharded/bitmap/buckets) fall back to broadcast
- * until their prototypes land.  See syncrep_wakeup_redesign.md.
+ * Sharded wakeup helpers (Design A).  A waiter is inserted into the shard
+ * selected by its backend slot (MyProcNumber % SYNCREP_WAKEUP_SHARDS), kept
+ * ordered by waitLSN ascending; a walsender pops the covered prefix of every
+ * shard and SetLatch()es only those waiters.  minLSN per shard lets the
+ * walsender skip a shard in O(1) when even its lowest waiter is not covered.
+ */
+static inline SyncRepShard *
+SyncRepShardFor(int mode, int pgprocno)
+{
+	return &WalSndCtl->syncRepShard[mode][pgprocno % SYNCREP_WAKEUP_SHARDS];
+}
+
+/* Insert MyProc into the shard's queue (ordered by waitLSN) if not in it. */
+static void
+SyncRepShardPublish(int mode, XLogRecPtr lsn)
+{
+	SyncRepShard *shard = SyncRepShardFor(mode, MyProcNumber);
+	dlist_iter iter;
+
+	MyProc->waitLSN = lsn;
+	MyProc->syncRepWaitMode = mode;
+
+	SpinLockAcquire(&shard->lock);
+	if (dlist_node_is_detached(&MyProc->syncRepLinks))
+	{
+		MyProc->syncRepGen++;
+		dlist_reverse_foreach(iter, &shard->queue)
+		{
+			PGPROC	   *proc = dlist_container(PGPROC, syncRepLinks, iter.cur);
+
+			if (proc->waitLSN < lsn)
+			{
+				dlist_insert_after(&proc->syncRepLinks, &MyProc->syncRepLinks);
+				goto inserted;
+			}
+		}
+		dlist_push_head(&shard->queue, &MyProc->syncRepLinks);
+inserted:
+		if (lsn < pg_atomic_read_u64(&shard->minLSN))
+			pg_atomic_write_u64(&shard->minLSN, lsn);
+	}
+	SpinLockRelease(&shard->lock);
+}
+
+/* Pop every waiter with waitLSN <= synced_lsn from every shard; wake them. */
+static void
+SyncRepShardRelease(int mode, XLogRecPtr synced_lsn)
+{
+	int			j;
+
+	for (j = 0; j < SYNCREP_WAKEUP_SHARDS; j++)
+	{
+		SyncRepShard *shard = &WalSndCtl->syncRepShard[mode][j];
+
+		if (pg_atomic_read_u64(&shard->minLSN) > synced_lsn)
+			continue;			/* whole shard above the bar */
+
+		SpinLockAcquire(&shard->lock);
+		while (!dlist_is_empty(&shard->queue))
+		{
+			PGPROC	   *proc = dlist_head_element(PGPROC, syncRepLinks,
+												   &shard->queue);
+
+			if (proc->waitLSN > synced_lsn)
+				break;			/* head not covered; the rest are higher */
+
+			dlist_delete_thoroughly(&proc->syncRepLinks);
+			dlist_node_init(&proc->syncRepLinks);
+			SetLatch(&proc->procLatch);
+		}
+		if (dlist_is_empty(&shard->queue))
+			pg_atomic_write_u64(&shard->minLSN, PG_UINT64_MAX);
+		else
+		{
+			PGPROC	   *head = dlist_head_element(PGPROC, syncRepLinks,
+												   &shard->queue);
+
+			pg_atomic_write_u64(&shard->minLSN, head->waitLSN);
+		}
+		SpinLockRelease(&shard->lock);
+	}
+}
+
+/* Remove MyProc from its shard (if queued). */
+static void
+SyncRepShardCancel(void)
+{
+	int			mode = MyProc->syncRepWaitMode;
+	SyncRepShard *shard;
+
+	if (mode < 0 || mode >= NUM_SYNC_REP_WAIT_MODE)
+		return;					/* never published */
+
+	shard = SyncRepShardFor(mode, MyProcNumber);
+	SpinLockAcquire(&shard->lock);
+	if (!dlist_node_is_detached(&MyProc->syncRepLinks))
+	{
+		dlist_delete_thoroughly(&MyProc->syncRepLinks);
+		dlist_node_init(&MyProc->syncRepLinks);
+		if (dlist_is_empty(&shard->queue))
+			pg_atomic_write_u64(&shard->minLSN, PG_UINT64_MAX);
+		else
+		{
+			PGPROC	   *head = dlist_head_element(PGPROC, syncRepLinks,
+												   &shard->queue);
+			pg_atomic_write_u64(&shard->minLSN, head->waitLSN);
+		}
+	}
+	SpinLockRelease(&shard->lock);
+	MyProc->syncRepWaitMode = SYNC_REP_NO_WAIT;
+}
+
+/*
+ * Wakeup-mechanism dispatchers.  Publish registers before the predicate
+ * recheck, Release wakes covered waiters after lsn[mode] advances, Cancel
+ * unregisters on the way out.  "broadcast" is the baseline; "sharded" is the
+ * targeted wakeup (Design A).  See syncrep_wakeup_redesign.md.
  */
 static void
 SyncRepWakeupPublish(int mode, XLogRecPtr lsn)
 {
-	(void) lsn;					/* used by the targeted methods */
-	ConditionVariablePrepareToSleep(&WalSndCtl->syncRepCV[mode]);
+	if (syncrep_wakeup_method == SYNCREP_WAKEUP_SHARDED)
+		SyncRepShardPublish(mode, lsn);
+	else
+		ConditionVariablePrepareToSleep(&WalSndCtl->syncRepCV[mode]);
 }
 
 static void
 SyncRepWakeupRelease(int mode, XLogRecPtr synced_lsn)
 {
-	(void) synced_lsn;			/* used by the targeted methods */
-	ConditionVariableBroadcast(&WalSndCtl->syncRepCV[mode]);
+	if (syncrep_wakeup_method == SYNCREP_WAKEUP_SHARDED)
+		SyncRepShardRelease(mode, synced_lsn);
+	else
+		ConditionVariableBroadcast(&WalSndCtl->syncRepCV[mode]);
+}
+
+static void
+SyncRepWakeupCancel(void)
+{
+	if (syncrep_wakeup_method == SYNCREP_WAKEUP_SHARDED)
+		SyncRepShardCancel();
+	else
+		ConditionVariableCancelSleep();
 }
 
 /*
@@ -352,7 +479,7 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 		}
 	}
 
-	ConditionVariableCancelSleep();
+	SyncRepWakeupCancel();
 
 	/*
 	 * Clean up state.  No SyncRepLock is needed: we are not on any shared
@@ -385,7 +512,7 @@ SyncRepCleanupAtProcExit(void)
 	 */
 	if (MyProc->syncRepState != SYNC_REP_NOT_WAITING)
 	{
-		ConditionVariableCancelSleep();
+		SyncRepWakeupCancel();
 		MyProc->syncRepState = SYNC_REP_NOT_WAITING;
 		MyProc->waitLSN = InvalidXLogRecPtr;
 	}

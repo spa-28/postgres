@@ -117,6 +117,9 @@ extern void syncrep_scanner_finish(yyscan_t yyscanner);
 #define SYNCREP_WAKEUP_BITMAP		2
 #define SYNCREP_WAKEUP_BUCKETS		3
 
+/* Number of per-mode shards for syncrep_wakeup_method=sharded (power of two). */
+#define SYNCREP_WAKEUP_SHARDS	32
+
 extern PGDLLIMPORT int syncrep_wakeup_method;
 
 #endif							/* _SYNCREP_H */
