@@ -106,4 +106,17 @@ extern void syncrep_yyerror(SyncRepConfigData **syncrep_parse_result_p, char **s
 extern void syncrep_scanner_init(const char *str, yyscan_t *yyscannerp);
 extern void syncrep_scanner_finish(yyscan_t yyscanner);
 
+/*
+ * syncrep_wakeup_method selects how a walsender wakes synchronous-replication
+ * waiters when the synced position advances.  Only BROADCAST is implemented;
+ * the others are placeholders for the targeted-wakeup redesign (see
+ * src/backend/replication/syncrep_wakeup_redesign.md).
+ */
+#define SYNCREP_WAKEUP_BROADCAST	0
+#define SYNCREP_WAKEUP_SHARDED		1
+#define SYNCREP_WAKEUP_BITMAP		2
+#define SYNCREP_WAKEUP_BUCKETS		3
+
+extern PGDLLIMPORT int syncrep_wakeup_method;
+
 #endif							/* _SYNCREP_H */

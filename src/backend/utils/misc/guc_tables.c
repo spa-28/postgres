@@ -128,6 +128,19 @@ StaticAssertDecl(lengthof(bytea_output_options) == (BYTEA_OUTPUT_HEX + 2),
 				 "array length mismatch");
 
 /*
+ * How a walsender wakes sync-replication waiters on each synced-position
+ * advance.  Only "broadcast" is implemented; the others are placeholders for
+ * the targeted-wakeup redesign (see src/backend/replication/syncrep_wakeup_redesign.md).
+ */
+static const struct config_enum_entry syncrep_wakeup_method_options[] = {
+	{"broadcast", SYNCREP_WAKEUP_BROADCAST, false},
+	{"sharded", SYNCREP_WAKEUP_SHARDED, false},
+	{"bitmap", SYNCREP_WAKEUP_BITMAP, false},
+	{"buckets", SYNCREP_WAKEUP_BUCKETS, false},
+	{NULL, 0, false}
+};
+
+/*
  * We have different sets for client and server message level options because
  * they sort slightly different (see "log" level), and because "fatal"/"panic"
  * aren't sensible for client_min_messages.
@@ -5003,6 +5016,16 @@ struct config_string ConfigureNamesString[] =
 
 struct config_enum ConfigureNamesEnum[] =
 {
+	{
+		{"syncrep_wakeup_method", PGC_SIGHUP, REPLICATION_SENDING,
+			gettext_noop("Selects how the primary wakes synchronous-replication waiters when the synced position advances."),
+			gettext_noop("broadcast wakes all waiters (default); sharded/bitmap/buckets are experimental targeted-wakeup designs.")
+		},
+		&syncrep_wakeup_method,
+		SYNCREP_WAKEUP_BROADCAST, syncrep_wakeup_method_options,
+		NULL, NULL, NULL
+	},
+
 	{
 		{"backslash_quote", PGC_USERSET, COMPAT_OPTIONS_PREVIOUS,
 			gettext_noop("Sets whether \"\\'\" is allowed in string literals."),

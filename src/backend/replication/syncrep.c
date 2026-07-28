@@ -98,6 +98,9 @@ static bool announce_next_takeover = true;
 SyncRepConfigData *SyncRepConfig = NULL;
 static int	SyncRepWaitMode = SYNC_REP_NO_WAIT;
 
+/* Selects the wakeup mechanism; see syncrep_wakeup_redesign.md. */
+int			syncrep_wakeup_method = SYNCREP_WAKEUP_BROADCAST;
+
 static bool SyncRepGetSyncRecPtr(XLogRecPtr *writePtr,
 								 XLogRecPtr *flushPtr,
 								 XLogRecPtr *applyPtr,
@@ -116,6 +119,30 @@ static void SyncRepGetNthLatestSyncRecPtr(XLogRecPtr *writePtr,
 static int	SyncRepGetStandbyPriority(void);
 static int	standby_priority_comparator(const void *a, const void *b);
 static int	cmp_lsn(const void *a, const void *b);
+
+static void SyncRepWakeupPublish(int mode, XLogRecPtr lsn);
+static void SyncRepWakeupRelease(int mode, XLogRecPtr synced_lsn);
+
+/*
+ * Wakeup-mechanism dispatchers.  The waiter registers itself before the
+ * predicate recheck (Publish), and the walsender wakes covered waiters after
+ * advancing lsn[mode] (Release).  Only the broadcast method is implemented
+ * today; the targeted methods (sharded/bitmap/buckets) fall back to broadcast
+ * until their prototypes land.  See syncrep_wakeup_redesign.md.
+ */
+static void
+SyncRepWakeupPublish(int mode, XLogRecPtr lsn)
+{
+	(void) lsn;					/* used by the targeted methods */
+	ConditionVariablePrepareToSleep(&WalSndCtl->syncRepCV[mode]);
+}
+
+static void
+SyncRepWakeupRelease(int mode, XLogRecPtr synced_lsn)
+{
+	(void) synced_lsn;			/* used by the targeted methods */
+	ConditionVariableBroadcast(&WalSndCtl->syncRepCV[mode]);
+}
 
 /*
  * ===========================================================
@@ -253,8 +280,8 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 	{
 		int			rc;
 
-		/* (Re-)enter the CV wait list before re-checking the predicate. */
-		ConditionVariablePrepareToSleep(&WalSndCtl->syncRepCV[mode]);
+		/* (Re-)register on the wait list before re-checking the predicate. */
+		SyncRepWakeupPublish(mode, lsn);
 
 		/* Reset latch before testing state. */
 		ResetLatch(MyLatch);
@@ -490,19 +517,19 @@ SyncRepReleaseWaiters(void)
 	{
 		pg_atomic_monotonic_advance_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_WRITE],
 										writePtr);
-		ConditionVariableBroadcast(&WalSndCtl->syncRepCV[SYNC_REP_WAIT_WRITE]);
+		SyncRepWakeupRelease(SYNC_REP_WAIT_WRITE, writePtr);
 	}
 	if (pg_atomic_read_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_FLUSH]) < flushPtr)
 	{
 		pg_atomic_monotonic_advance_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_FLUSH],
 										flushPtr);
-		ConditionVariableBroadcast(&WalSndCtl->syncRepCV[SYNC_REP_WAIT_FLUSH]);
+		SyncRepWakeupRelease(SYNC_REP_WAIT_FLUSH, flushPtr);
 	}
 	if (pg_atomic_read_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_APPLY]) < applyPtr)
 	{
 		pg_atomic_monotonic_advance_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_APPLY],
 										applyPtr);
-		ConditionVariableBroadcast(&WalSndCtl->syncRepCV[SYNC_REP_WAIT_APPLY]);
+		SyncRepWakeupRelease(SYNC_REP_WAIT_APPLY, applyPtr);
 	}
 
 	elog(DEBUG3, "released waiters up to write %X/%X, flush %X/%X, apply %X/%X",
@@ -875,7 +902,7 @@ SyncRepUpdateSyncStandbysDefined(void)
 			int			i;
 
 			for (i = 0; i < NUM_SYNC_REP_WAIT_MODE; i++)
-				ConditionVariableBroadcast(&WalSndCtl->syncRepCV[i]);
+				SyncRepWakeupRelease(i, InvalidXLogRecPtr);
 		}
 	}
 	else if ((WalSndCtl->sync_standbys_status & SYNC_STANDBY_INIT) == 0)
