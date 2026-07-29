@@ -146,10 +146,25 @@ SerializeWalRecord(XLogReaderState *record, StringInfo buf)
 		appendBinaryStringInfo(buf, (char *) &present, sizeof(present));
 		if (present)
 		{
+			Size		data_len = 0;
+			char	   *data;
+			uint8		has_data;
+
 			XLogRecGetBlockTag(record, block_id, &rlocator, &forknum, &blkno);
 			appendBinaryStringInfo(buf, (char *) &rlocator, sizeof(rlocator));
 			appendBinaryStringInfo(buf, (char *) &forknum, sizeof(forknum));
 			appendBinaryStringInfo(buf, (char *) &blkno, sizeof(blkno));
+
+			/* Per-block "data" payload (e.g. tuple bytes for HEAP records).
+			 * Block images are not needed: the allowlist excludes FPI records. */
+			data = XLogRecGetBlockData(record, block_id, &data_len);
+			has_data = (data != NULL) ? 1 : 0;
+			appendBinaryStringInfo(buf, (char *) &has_data, sizeof(has_data));
+			if (has_data)
+			{
+				appendBinaryStringInfo(buf, (char *) &data_len, sizeof(data_len));
+				appendBinaryStringInfo(buf, data, data_len);
+			}
 		}
 	}
 }
@@ -210,6 +225,10 @@ DeserializeAndVerifyWalRecord(XLogReaderState *record, const char *msg, Size len
 		REDO_COPY(present, uint8);
 		if (present)
 		{
+			Size		orig_data_len = 0;
+			char	   *orig_data;
+			uint8		has_data;
+
 			REDO_COPY(rlocator, RelFileLocator);
 			REDO_COPY(forknum, ForkNumber);
 			REDO_COPY(blkno, BlockNumber);
@@ -220,6 +239,21 @@ DeserializeAndVerifyWalRecord(XLogReaderState *record, const char *msg, Size len
 						  sizeof(RelFileLocator)) == 0);
 			Assert(forknum == orig_forknum);
 			Assert(blkno == orig_blkno);
+
+			REDO_COPY(has_data, uint8);
+			orig_data = XLogRecGetBlockData(record, block_id, &orig_data_len);
+			if (has_data)
+			{
+				Size		data_len;
+
+				REDO_COPY(data_len, Size);
+				Assert(orig_data != NULL);
+				Assert(data_len == orig_data_len);
+				Assert(memcmp(p, orig_data, data_len) == 0);
+				p += data_len;
+			}
+			else
+				Assert(orig_data == NULL);
 		}
 		else
 			Assert(!XLogRecHasBlockRef(record, block_id));
