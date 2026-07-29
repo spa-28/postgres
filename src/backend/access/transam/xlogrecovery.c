@@ -1674,9 +1674,9 @@ RecoveryApplyRecord(XLogReaderState *xlogreader, XLogRecord *record,
 					TimeLineID *replayTLI)
 {
 	/*
-	 * When parallel redo is enabled, try to hand the record to a worker; until
-	 * workers are wired up RedoParallelDispatch() always returns false and the
-	 * leader applies the record itself.
+	 * When parallel redo is enabled, try to hand the record to a worker;
+	 * until workers are wired up RedoParallelDispatch() always returns false
+	 * and the leader applies the record itself.
 	 */
 	if (recovery_parallel_workers > 0 && RedoParallelDispatch(xlogreader))
 		return;

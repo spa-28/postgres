@@ -40,7 +40,7 @@
 #include "utils/memutils.h"
 
 /* Magic + toc keys for the per-worker DSM segment. */
-#define REDO_PARALLEL_SHM_MAGIC		0x52454431U	/* "RED1" */
+#define REDO_PARALLEL_SHM_MAGIC		0x52454431U /* "RED1" */
 #define REDO_PARALLEL_KEY_MQ		0
 #define REDO_PARALLEL_QUEUE_SIZE	(16 * 1024)
 
@@ -52,7 +52,7 @@ typedef enum
 	PAR_REJECT,					/* must run in the leader, with a barrier */
 	PAR_SERIAL,					/* leader applies; no extra barrier needed */
 	PAR_BLOCK,					/* candidate for a redo worker */
-} ParallelRedoClass;
+}			ParallelRedoClass;
 
 /* Leader-side state for one redo worker. */
 typedef struct RedoWorkerSlot
@@ -60,13 +60,13 @@ typedef struct RedoWorkerSlot
 	dsm_segment *seg;
 	shm_mq_handle *mq_handle;
 	BackgroundWorkerHandle *handle;
-} RedoWorkerSlot;
+}			RedoWorkerSlot;
 
 static struct
 {
 	int			nworkers;
 	RedoWorkerSlot *slots;		/* [nworkers], NULL entries are not running */
-} redo_parallel = {0, NULL};
+}			redo_parallel = {0, NULL};
 
 /*
  * Classify a WAL record for parallel redo, without running rm_redo().  See
@@ -139,7 +139,7 @@ SerializeWalRecord(XLogReaderState *record, StringInfo buf)
 	{
 		RelFileLocator rlocator;
 		ForkNumber	forknum;
-		BlockNumber	blkno;
+		BlockNumber blkno;
 		uint8		present;
 
 		present = XLogRecHasBlockRef(record, block_id) ? 1 : 0;
@@ -155,8 +155,11 @@ SerializeWalRecord(XLogReaderState *record, StringInfo buf)
 			appendBinaryStringInfo(buf, (char *) &forknum, sizeof(forknum));
 			appendBinaryStringInfo(buf, (char *) &blkno, sizeof(blkno));
 
-			/* Per-block "data" payload (e.g. tuple bytes for HEAP records).
-			 * Block images are not needed: the allowlist excludes FPI records. */
+			/*
+			 * Per-block "data" payload (e.g. tuple bytes for HEAP records).
+			 * Block images are not needed: the allowlist excludes FPI
+			 * records.
+			 */
 			data = XLogRecGetBlockData(record, block_id, &data_len);
 			has_data = (data != NULL) ? 1 : 0;
 			appendBinaryStringInfo(buf, (char *) &has_data, sizeof(has_data));
@@ -216,10 +219,10 @@ DeserializeAndVerifyWalRecord(XLogReaderState *record, const char *msg, Size len
 	{
 		RelFileLocator rlocator;
 		ForkNumber	forknum;
-		BlockNumber	blkno;
+		BlockNumber blkno;
 		RelFileLocator orig_rlocator;
 		ForkNumber	orig_forknum;
-		BlockNumber	orig_blkno;
+		BlockNumber orig_blkno;
 		uint8		present;
 
 		REDO_COPY(present, uint8);
@@ -292,7 +295,7 @@ RedoParallelDispatch(XLogReaderState *record)
  * worker could not be started.
  */
 static bool
-redo_parallel_setup_worker(RedoWorkerSlot *slot)
+redo_parallel_setup_worker(RedoWorkerSlot * slot)
 {
 	shm_toc_estimator estimator;
 	Size		segsize;
@@ -441,7 +444,7 @@ RedoParallelShutdown(void)
 void
 redo_parallel_worker_main(Datum main_arg)
 {
-	dsm_handle handle = (dsm_handle) DatumGetUInt64(main_arg);
+	dsm_handle	handle = (dsm_handle) DatumGetUInt64(main_arg);
 	dsm_segment *seg;
 	shm_toc    *toc;
 	shm_mq	   *mq;
@@ -467,8 +470,10 @@ redo_parallel_worker_main(Datum main_arg)
 
 		if (res == SHM_MQ_SUCCESS)
 		{
-			/* TODO (C4b): reconstruct the WAL record and run rm_redo, then
-			 * signal the leader that this record is done. */
+			/*
+			 * TODO (C4b): reconstruct the WAL record and run rm_redo, then
+			 * signal the leader that this record is done.
+			 */
 			continue;
 		}
 		else if (res == SHM_MQ_WOULD_BLOCK)
