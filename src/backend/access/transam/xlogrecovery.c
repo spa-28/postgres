@@ -1943,6 +1943,28 @@ PerformWalRecovery(void)
 /*
  * Subroutine of PerformWalRecovery, to apply one WAL record.
  */
+/*
+ * Apply (redo) one WAL record via its resource manager, and verify backup-page
+ * consistency if the record requests it.  This is the part a parallel redo
+ * worker will eventually run in its own process; the startup (leader) process
+ * owns everything else around it (see ApplyWalRecord).  At N=0 it is called
+ * inline by the leader, exactly as before.
+ */
+static void
+ApplyWalRecord_Redo(XLogReaderState *xlogreader, XLogRecord *record)
+{
+	/* Now apply the WAL record itself */
+	GetRmgr(record->xl_rmid).rm_redo(xlogreader);
+
+	/*
+	 * After redo, check whether the backup pages associated with the WAL
+	 * record are consistent with the existing pages. This check is done only
+	 * if consistency check is enabled for this record.
+	 */
+	if ((record->xl_info & XLR_CHECK_CONSISTENCY) != 0)
+		verifyBackupPageConsistency(xlogreader);
+}
+
 static void
 ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *replayTLI)
 {
@@ -2026,16 +2048,8 @@ ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *repl
 	if (record->xl_rmid == RM_XLOG_ID)
 		xlogrecovery_redo(xlogreader, *replayTLI);
 
-	/* Now apply the WAL record itself */
-	GetRmgr(record->xl_rmid).rm_redo(xlogreader);
-
-	/*
-	 * After redo, check whether the backup pages associated with the WAL
-	 * record are consistent with the existing pages. This check is done only
-	 * if consistency check is enabled for this record.
-	 */
-	if ((record->xl_info & XLR_CHECK_CONSISTENCY) != 0)
-		verifyBackupPageConsistency(xlogreader);
+	/* Now apply the WAL record itself, and verify consistency if requested. */
+	ApplyWalRecord_Redo(xlogreader, record);
 
 	/* Pop the error context stack */
 	error_context_stack = errcallback.previous;
