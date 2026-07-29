@@ -32,6 +32,7 @@
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
+#include "storage/bufmgr.h"
 #include "storage/dsm.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
@@ -264,6 +265,166 @@ DeserializeAndVerifyWalRecord(XLogReaderState *record, const char *msg, Size len
 	Assert(p == end);
 }
 
+/*
+ * Rebuild a DecodedXLogRecord from a serialized message, exactly as a redo
+ * worker must (it has no access to the leader's XLogReaderState), and Assert
+ * that every field rm_redo consults matches the leader's actual decoded record.
+ * This is the prerequisite for running rm_redo() in a worker; the worker still
+ * needs buffer-manager setup before it can actually call it.  Caller frees the
+ * result with ReconstructFreeDecodedRecord().
+ */
+static DecodedXLogRecord *
+ReconstructDecodedRecord(XLogReaderState *record, const char *msg, Size len)
+{
+	const char *p = msg;
+	const char *end = msg + len;
+	DecodedXLogRecord *d;
+	RmgrId		rmid;
+	uint8		info;
+	TransactionId xid;
+	XLogRecPtr	read_ptr;
+	XLogRecPtr	end_ptr;
+	Size		main_len;
+	int			max_block_id;
+	int			block_id;
+	Size		need;
+
+	REDO_COPY(rmid, RmgrId);
+	REDO_COPY(info, uint8);
+	REDO_COPY(xid, TransactionId);
+	REDO_COPY(read_ptr, XLogRecPtr);
+	REDO_COPY(end_ptr, XLogRecPtr);
+	REDO_COPY(main_len, Size);
+	REDO_COPY(max_block_id, int);
+
+	need = offsetof(DecodedXLogRecord, blocks) +
+		sizeof(DecodedBkpBlock) * (max_block_id + 1);
+	d = palloc0(need);
+	d->size = need;
+	d->oversized = true;
+	d->lsn = read_ptr;
+	d->next_lsn = end_ptr;
+	/* tot_len/prev/crc aren't in the message; carry the full header from the
+	 * leader, then overwrite the fields we did serialize. */
+	d->header = record->record->header;
+	d->header.xl_rmid = rmid;
+	d->header.xl_info = info;
+	d->header.xl_xid = xid;
+	d->max_block_id = max_block_id;
+	d->main_data_len = main_len;
+	if (main_len > 0)
+	{
+		Assert(end - p >= (ptrdiff_t) main_len);
+		d->main_data = palloc(main_len);
+		memcpy(d->main_data, p, main_len);
+		p += main_len;
+	}
+
+	for (block_id = 0; block_id <= max_block_id; block_id++)
+	{
+		DecodedBkpBlock *b = &d->blocks[block_id];
+		uint8		present;
+
+		REDO_COPY(present, uint8);
+		b->in_use = present;
+		b->prefetch_buffer = InvalidBuffer;
+		b->has_image = false;
+		b->apply_image = false;
+		b->bkp_image = NULL;
+		if (present)
+		{
+			uint8		has_data;
+
+			REDO_COPY(b->rlocator, RelFileLocator);
+			REDO_COPY(b->forknum, ForkNumber);
+			REDO_COPY(b->blkno, BlockNumber);
+			REDO_COPY(has_data, uint8);
+			b->has_data = has_data;
+			if (has_data)
+			{
+				Size		data_len;
+
+				REDO_COPY(data_len, Size);
+				Assert(data_len <= PG_UINT16_MAX);
+				b->data_len = (uint16) data_len;
+				b->data_bufsz = (uint16) data_len;
+				Assert(end - p >= (ptrdiff_t) data_len);
+				b->data = palloc(data_len);
+				memcpy(b->data, p, data_len);
+				p += data_len;
+			}
+			else
+			{
+				b->data_len = 0;
+				b->data_bufsz = 0;
+				b->data = NULL;
+			}
+		}
+	}
+	Assert(p == end);
+
+	/* Verify the reconstruction field-by-field against the leader's record. */
+	Assert(d->header.xl_rmid == XLogRecGetRmid(record));
+	Assert(d->header.xl_info == XLogRecGetInfo(record));
+	Assert(d->header.xl_xid == XLogRecGetXid(record));
+	Assert(d->lsn == record->ReadRecPtr);
+	Assert(d->next_lsn == record->EndRecPtr);
+	Assert(d->main_data_len == XLogRecGetDataLen(record));
+	if (d->main_data_len > 0)
+		Assert(memcmp(d->main_data, XLogRecGetData(record),
+					  d->main_data_len) == 0);
+	Assert(d->max_block_id == XLogRecMaxBlockId(record));
+	for (block_id = 0; block_id <= d->max_block_id; block_id++)
+	{
+		DecodedBkpBlock *b = &d->blocks[block_id];
+
+		Assert(b->in_use == XLogRecHasBlockRef(record, block_id));
+		if (b->in_use)
+		{
+			RelFileLocator rlocator;
+			ForkNumber	forknum;
+			BlockNumber	blkno;
+			Size		orig_data_len = 0;
+			char	   *orig_data;
+
+			XLogRecGetBlockTag(record, block_id, &rlocator, &forknum, &blkno);
+			Assert(memcmp(&b->rlocator, &rlocator,
+						  sizeof(RelFileLocator)) == 0);
+			Assert(b->forknum == forknum);
+			Assert(b->blkno == blkno);
+			orig_data = XLogRecGetBlockData(record, block_id, &orig_data_len);
+			Assert(b->has_data == (orig_data != NULL));
+			if (b->has_data)
+			{
+				Assert(b->data_len == orig_data_len);
+				Assert(memcmp(b->data, orig_data, b->data_len) == 0);
+			}
+			/* The allowlist excludes FPI records. */
+			Assert(!b->has_image);
+			Assert(!XLogRecHasBlockImage(record, block_id));
+		}
+	}
+
+	return d;
+}
+
+static void
+ReconstructFreeDecodedRecord(DecodedXLogRecord *d)
+{
+	int			block_id;
+
+	if (d->main_data)
+		pfree(d->main_data);
+	for (block_id = 0; block_id <= d->max_block_id; block_id++)
+	{
+		DecodedBkpBlock *b = &d->blocks[block_id];
+
+		if (b->in_use && b->has_data && b->data)
+			pfree(b->data);
+	}
+	pfree(d);
+}
+
 bool
 RedoParallelDispatch(XLogReaderState *record)
 {
@@ -279,10 +440,16 @@ RedoParallelDispatch(XLogReaderState *record)
 	if (ParallelRedoClassify(record) == PAR_BLOCK)
 	{
 		StringInfoData msg;
+		DecodedXLogRecord *decoded;
 
 		initStringInfo(&msg);
 		SerializeWalRecord(record, &msg);
 		DeserializeAndVerifyWalRecord(record, msg.data, msg.len);
+		/* Also rebuild a DecodedXLogRecord from the message, as a worker must,
+		 * and verify it matches -- this is the prerequisite for running rm_redo
+		 * in a worker. */
+		decoded = ReconstructDecodedRecord(record, msg.data, msg.len);
+		ReconstructFreeDecodedRecord(decoded);
 		pfree(msg.data);
 	}
 
