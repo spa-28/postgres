@@ -31,6 +31,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "access/redo_parallel.h"
 #include "access/timeline.h"
 #include "access/transam.h"
 #include "access/xact.h"
@@ -1663,6 +1664,20 @@ ShutdownWalRecovery(void)
 }
 
 /*
+ * Apply one WAL record, via the parallel-redo dispatcher when enabled, or
+ * directly (serially) otherwise.  At recovery_parallel_workers == 0 this is
+ * exactly ApplyWalRecord(); when > 0 the dispatcher (added in later phases)
+ * may hand parallel-safe records to workers and apply the rest itself.
+ */
+static inline void
+RecoveryApplyRecord(XLogReaderState *xlogreader, XLogRecord *record,
+					TimeLineID *replayTLI)
+{
+	/* TODO: if (recovery_parallel_workers > 0) dispatch via RedoParallel. */
+	ApplyWalRecord(xlogreader, record, replayTLI);
+}
+
+/*
  * Perform WAL recovery.
  *
  * If the system was shut down cleanly, this is never called.
@@ -1755,6 +1770,8 @@ PerformWalRecovery(void)
 
 		RmgrStartup();
 
+		RedoParallelInit(recovery_parallel_workers);
+
 		ereport(LOG,
 				(errmsg("redo starts at %X/%X",
 						LSN_FORMAT_ARGS(xlogreader->ReadRecPtr))));
@@ -1838,7 +1855,7 @@ PerformWalRecovery(void)
 			/*
 			 * Apply the record
 			 */
-			ApplyWalRecord(xlogreader, record, &replayTLI);
+			RecoveryApplyRecord(xlogreader, record, &replayTLI);
 
 			/* Exit loop if we reached inclusive recovery target */
 			if (recoveryStopsAfter(xlogreader))
@@ -1850,6 +1867,8 @@ PerformWalRecovery(void)
 			/* Else, try to fetch the next WAL record */
 			record = ReadRecord(xlogprefetcher, LOG, false, replayTLI);
 		} while (record != NULL);
+
+		RedoParallelShutdown();
 
 		/*
 		 * end of main redo apply loop

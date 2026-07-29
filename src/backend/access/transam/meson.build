@@ -16,6 +16,7 @@ backend_sources += files(
   'varsup.c',
   'xact.c',
   'xlog.c',
+  'redo_parallel.c',
   'xlogarchive.c',
   'xlogbackup.c',
   'xlogfuncs.c',

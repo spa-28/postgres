@@ -276,6 +276,8 @@
 #recovery_prefetch = try	# prefetch pages referenced in the WAL?
 #wal_decode_buffer_size = 512kB	# lookahead window used for prefetching
 				# (change requires restart)
+#recovery_parallel_workers = 0	# parallel WAL redo workers (0 = serial)
+				# (change requires restart)
 
 # - Archiving -
 
