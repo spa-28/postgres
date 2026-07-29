@@ -28,6 +28,7 @@
 #include "access/redo_parallel.h"
 #include "access/xlog_internal.h"
 #include "access/xlogreader.h"
+#include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
@@ -107,13 +108,146 @@ ParallelRedoClassify(XLogReaderState *record)
 	return PAR_SERIAL;
 }
 
+/*
+ * Serialize the redo-relevant fields of a WAL record into a self-contained
+ * message (header + main_data + per-block tags), so a worker could redo it
+ * without the leader's XLogReaderState.  Block images and per-block "data" are
+ * not included yet; they will be once workers actually run rm_redo.  In this
+ * phase the message is round-tripped in the leader to validate the format.
+ */
+static void
+SerializeWalRecord(XLogReaderState *record, StringInfo buf)
+{
+	RmgrId		rmid = XLogRecGetRmid(record);
+	uint8		info = XLogRecGetInfo(record);
+	TransactionId xid = XLogRecGetXid(record);
+	Size		main_len = XLogRecGetDataLen(record);
+	int			max_block_id = XLogRecMaxBlockId(record);
+	int			block_id;
+
+	appendBinaryStringInfo(buf, (char *) &rmid, sizeof(rmid));
+	appendBinaryStringInfo(buf, (char *) &info, sizeof(info));
+	appendBinaryStringInfo(buf, (char *) &xid, sizeof(xid));
+	appendBinaryStringInfo(buf, (char *) &record->ReadRecPtr, sizeof(XLogRecPtr));
+	appendBinaryStringInfo(buf, (char *) &record->EndRecPtr, sizeof(XLogRecPtr));
+	appendBinaryStringInfo(buf, (char *) &main_len, sizeof(main_len));
+	appendBinaryStringInfo(buf, (char *) &max_block_id, sizeof(max_block_id));
+
+	appendBinaryStringInfo(buf, XLogRecGetData(record), main_len);
+
+	for (block_id = 0; block_id <= max_block_id; block_id++)
+	{
+		RelFileLocator rlocator;
+		ForkNumber	forknum;
+		BlockNumber	blkno;
+		uint8		present;
+
+		present = XLogRecHasBlockRef(record, block_id) ? 1 : 0;
+		appendBinaryStringInfo(buf, (char *) &present, sizeof(present));
+		if (present)
+		{
+			XLogRecGetBlockTag(record, block_id, &rlocator, &forknum, &blkno);
+			appendBinaryStringInfo(buf, (char *) &rlocator, sizeof(rlocator));
+			appendBinaryStringInfo(buf, (char *) &forknum, sizeof(forknum));
+			appendBinaryStringInfo(buf, (char *) &blkno, sizeof(blkno));
+		}
+	}
+}
+
+#define REDO_COPY(dst, type) do { \
+	Assert(end - p >= (ptrdiff_t) sizeof(type)); \
+	memcpy(&(dst), p, sizeof(type)); \
+	p += sizeof(type); \
+} while (0)
+
+/*
+ * Deserialize a message produced by SerializeWalRecord and Assert that it
+ * matches the original record.  Pure validation in this phase (no worker rm_redo).
+ */
+static void
+DeserializeAndVerifyWalRecord(XLogReaderState *record, const char *msg, Size len)
+{
+	const char *p = msg;
+	const char *end = msg + len;
+	RmgrId		rmid;
+	uint8		info;
+	TransactionId xid;
+	XLogRecPtr	read_ptr;
+	XLogRecPtr	end_ptr;
+	Size		main_len;
+	int			max_block_id;
+	int			block_id;
+
+	REDO_COPY(rmid, RmgrId);
+	REDO_COPY(info, uint8);
+	REDO_COPY(xid, TransactionId);
+	REDO_COPY(read_ptr, XLogRecPtr);
+	REDO_COPY(end_ptr, XLogRecPtr);
+	REDO_COPY(main_len, Size);
+	REDO_COPY(max_block_id, int);
+
+	Assert(rmid == XLogRecGetRmid(record));
+	Assert(info == XLogRecGetInfo(record));
+	Assert(xid == XLogRecGetXid(record));
+	Assert(read_ptr == record->ReadRecPtr);
+	Assert(end_ptr == record->EndRecPtr);
+	Assert(main_len == XLogRecGetDataLen(record));
+
+	Assert(end - p >= (ptrdiff_t) main_len);
+	Assert(memcmp(p, XLogRecGetData(record), main_len) == 0);
+	p += main_len;
+
+	for (block_id = 0; block_id <= max_block_id; block_id++)
+	{
+		RelFileLocator rlocator;
+		ForkNumber	forknum;
+		BlockNumber	blkno;
+		RelFileLocator orig_rlocator;
+		ForkNumber	orig_forknum;
+		BlockNumber	orig_blkno;
+		uint8		present;
+
+		REDO_COPY(present, uint8);
+		if (present)
+		{
+			REDO_COPY(rlocator, RelFileLocator);
+			REDO_COPY(forknum, ForkNumber);
+			REDO_COPY(blkno, BlockNumber);
+			Assert(XLogRecHasBlockRef(record, block_id));
+			XLogRecGetBlockTag(record, block_id,
+							   &orig_rlocator, &orig_forknum, &orig_blkno);
+			Assert(memcmp(&rlocator, &orig_rlocator,
+						  sizeof(RelFileLocator)) == 0);
+			Assert(forknum == orig_forknum);
+			Assert(blkno == orig_blkno);
+		}
+		else
+			Assert(!XLogRecHasBlockRef(record, block_id));
+	}
+	Assert(p == end);
+}
+
 bool
 RedoParallelDispatch(XLogReaderState *record)
 {
 	if (recovery_parallel_workers <= 0 || redo_parallel.nworkers <= 0)
 		return false;			/* serial path: leader applies everything */
 
-	(void) ParallelRedoClassify(record);	/* TODO: dispatch PAR_BLOCK records */
+	/*
+	 * For records a worker could eventually apply, exercise the serialization
+	 * format by round-tripping it in the leader and asserting the result
+	 * matches.  The leader still applies the record itself (no worker rm_redo
+	 * yet), so behavior is unchanged.
+	 */
+	if (ParallelRedoClassify(record) == PAR_BLOCK)
+	{
+		StringInfoData msg;
+
+		initStringInfo(&msg);
+		SerializeWalRecord(record, &msg);
+		DeserializeAndVerifyWalRecord(record, msg.data, msg.len);
+		pfree(msg.data);
+	}
 
 	return false;				/* leader applies */
 }
