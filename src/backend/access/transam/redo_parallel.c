@@ -39,10 +39,12 @@
 #include "storage/shm_mq.h"
 #include "storage/shm_toc.h"
 #include "utils/memutils.h"
+#include "utils/resowner.h"
 
 /* Magic + toc keys for the per-worker DSM segment. */
 #define REDO_PARALLEL_SHM_MAGIC		0x52454431U /* "RED1" */
 #define REDO_PARALLEL_KEY_MQ		0
+#define REDO_PARALLEL_KEY_DONE		1
 #define REDO_PARALLEL_QUEUE_SIZE	(16 * 1024)
 
 int			recovery_parallel_workers = 0;
@@ -60,6 +62,7 @@ typedef struct RedoWorkerSlot
 {
 	dsm_segment *seg;
 	shm_mq_handle *mq_handle;
+	pg_atomic_uint32 *done;
 	BackgroundWorkerHandle *handle;
 }			RedoWorkerSlot;
 
@@ -304,9 +307,12 @@ ReconstructDecodedRecord(XLogReaderState *record, const char *msg, Size len)
 	d->oversized = true;
 	d->lsn = read_ptr;
 	d->next_lsn = end_ptr;
-	/* tot_len/prev/crc aren't in the message; carry the full header from the
-	 * leader, then overwrite the fields we did serialize. */
-	d->header = record->record->header;
+	/* Carry the full header from the leader if available (for verification),
+	 * else zero (rm_redo doesn't use tot_len/prev/crc). */
+	if (record)
+		d->header = record->record->header;
+	else
+		memset(&d->header, 0, sizeof(d->header));
 	d->header.xl_rmid = rmid;
 	d->header.xl_info = info;
 	d->header.xl_xid = xid;
@@ -363,45 +369,47 @@ ReconstructDecodedRecord(XLogReaderState *record, const char *msg, Size len)
 	}
 	Assert(p == end);
 
-	/* Verify the reconstruction field-by-field against the leader's record. */
-	Assert(d->header.xl_rmid == XLogRecGetRmid(record));
-	Assert(d->header.xl_info == XLogRecGetInfo(record));
-	Assert(d->header.xl_xid == XLogRecGetXid(record));
-	Assert(d->lsn == record->ReadRecPtr);
-	Assert(d->next_lsn == record->EndRecPtr);
-	Assert(d->main_data_len == XLogRecGetDataLen(record));
-	if (d->main_data_len > 0)
-		Assert(memcmp(d->main_data, XLogRecGetData(record),
-					  d->main_data_len) == 0);
-	Assert(d->max_block_id == XLogRecMaxBlockId(record));
-	for (block_id = 0; block_id <= d->max_block_id; block_id++)
+	/* Verify the reconstruction against the leader's record (leader only). */
+	if (record)
 	{
-		DecodedBkpBlock *b = &d->blocks[block_id];
-
-		Assert(b->in_use == XLogRecHasBlockRef(record, block_id));
-		if (b->in_use)
+		Assert(d->header.xl_rmid == XLogRecGetRmid(record));
+		Assert(d->header.xl_info == XLogRecGetInfo(record));
+		Assert(d->header.xl_xid == XLogRecGetXid(record));
+		Assert(d->lsn == record->ReadRecPtr);
+		Assert(d->next_lsn == record->EndRecPtr);
+		Assert(d->main_data_len == XLogRecGetDataLen(record));
+		if (d->main_data_len > 0)
+			Assert(memcmp(d->main_data, XLogRecGetData(record),
+						  d->main_data_len) == 0);
+		Assert(d->max_block_id == XLogRecMaxBlockId(record));
+		for (block_id = 0; block_id <= d->max_block_id; block_id++)
 		{
-			RelFileLocator rlocator;
-			ForkNumber	forknum;
-			BlockNumber	blkno;
-			Size		orig_data_len = 0;
-			char	   *orig_data;
+			DecodedBkpBlock *b = &d->blocks[block_id];
 
-			XLogRecGetBlockTag(record, block_id, &rlocator, &forknum, &blkno);
-			Assert(memcmp(&b->rlocator, &rlocator,
-						  sizeof(RelFileLocator)) == 0);
-			Assert(b->forknum == forknum);
-			Assert(b->blkno == blkno);
-			orig_data = XLogRecGetBlockData(record, block_id, &orig_data_len);
-			Assert(b->has_data == (orig_data != NULL));
-			if (b->has_data)
+			Assert(b->in_use == XLogRecHasBlockRef(record, block_id));
+			if (b->in_use)
 			{
-				Assert(b->data_len == orig_data_len);
-				Assert(memcmp(b->data, orig_data, b->data_len) == 0);
+				RelFileLocator rlocator;
+				ForkNumber	forknum;
+				BlockNumber	blkno;
+				Size		orig_data_len = 0;
+				char	   *orig_data;
+
+				XLogRecGetBlockTag(record, block_id, &rlocator, &forknum, &blkno);
+				Assert(memcmp(&b->rlocator, &rlocator,
+							  sizeof(RelFileLocator)) == 0);
+				Assert(b->forknum == forknum);
+				Assert(b->blkno == blkno);
+				orig_data = XLogRecGetBlockData(record, block_id, &orig_data_len);
+				Assert(b->has_data == (orig_data != NULL));
+				if (b->has_data)
+				{
+					Assert(b->data_len == orig_data_len);
+					Assert(memcmp(b->data, orig_data, b->data_len) == 0);
+				}
+				Assert(!b->has_image);
+				Assert(!XLogRecHasBlockImage(record, block_id));
 			}
-			/* The allowlist excludes FPI records. */
-			Assert(!b->has_image);
-			Assert(!XLogRecHasBlockImage(record, block_id));
 		}
 	}
 
@@ -428,32 +436,45 @@ ReconstructFreeDecodedRecord(DecodedXLogRecord *d)
 bool
 RedoParallelDispatch(XLogReaderState *record)
 {
+	RedoWorkerSlot *slot;
+	StringInfoData msg;
+	shm_mq_result res;
+
 	if (recovery_parallel_workers <= 0 || redo_parallel.nworkers <= 0)
-		return false;			/* serial path: leader applies everything */
+		return false;
+	if (ParallelRedoClassify(record) != PAR_BLOCK)
+		return false;
 
-	/*
-	 * For records a worker could eventually apply, exercise the serialization
-	 * format by round-tripping it in the leader and asserting the result
-	 * matches.  The leader still applies the record itself (no worker rm_redo
-	 * yet), so behavior is unchanged.
-	 */
-	if (ParallelRedoClassify(record) == PAR_BLOCK)
+	/* Serial dispatch to worker[0] for now. */
+	slot = &redo_parallel.slots[0];
+	if (!slot->mq_handle || !slot->done)
+		return false;
+
+	initStringInfo(&msg);
+	SerializeWalRecord(record, &msg);
+	pg_atomic_write_u32(slot->done, 0);
+
+	res = shm_mq_send(slot->mq_handle, msg.len, msg.data, false, false);
+	pfree(msg.data);
+	if (res != SHM_MQ_SUCCESS)
+		return false;			/* fallback: leader applies */
+
+	/* Wait for worker to finish (poll — no cross-process latch needed). */
+	while (pg_atomic_read_u32(slot->done) == 0)
 	{
-		StringInfoData msg;
-		DecodedXLogRecord *decoded;
+		pid_t		pid;
 
-		initStringInfo(&msg);
-		SerializeWalRecord(record, &msg);
-		DeserializeAndVerifyWalRecord(record, msg.data, msg.len);
-		/* Also rebuild a DecodedXLogRecord from the message, as a worker must,
-		 * and verify it matches -- this is the prerequisite for running rm_redo
-		 * in a worker. */
-		decoded = ReconstructDecodedRecord(record, msg.data, msg.len);
-		ReconstructFreeDecodedRecord(decoded);
-		pfree(msg.data);
+		if (GetBackgroundWorkerPid(slot->handle, &pid) != BGWH_STARTED)
+			elog(PANIC, "parallel redo worker died during rm_redo");
+		WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+				  100L, 0);
+		ResetLatch(MyLatch);
 	}
 
-	return false;				/* leader applies */
+	if (pg_atomic_read_u32(slot->done) != 1)
+		elog(PANIC, "parallel redo worker reported error during rm_redo");
+
+	return true;				/* worker applied rm_redo */
 }
 
 /*
@@ -476,7 +497,8 @@ redo_parallel_setup_worker(RedoWorkerSlot * slot)
 
 	shm_toc_initialize_estimator(&estimator);
 	shm_toc_estimate_chunk(&estimator, queue_size);
-	shm_toc_estimate_keys(&estimator, 1);
+	shm_toc_estimate_chunk(&estimator, sizeof(pg_atomic_uint32));
+	shm_toc_estimate_keys(&estimator, 2);
 	segsize = shm_toc_estimate(&estimator);
 
 	seg = dsm_create(segsize, 0);
@@ -485,6 +507,10 @@ redo_parallel_setup_worker(RedoWorkerSlot * slot)
 	mq = shm_mq_create(shm_toc_allocate(toc, queue_size), queue_size);
 	shm_toc_insert(toc, REDO_PARALLEL_KEY_MQ, mq);
 	shm_mq_set_sender(mq, MyProc);
+
+	slot->done = shm_toc_allocate(toc, sizeof(pg_atomic_uint32));
+	pg_atomic_init_u32(slot->done, 0);
+	shm_toc_insert(toc, REDO_PARALLEL_KEY_DONE, slot->done);
 
 	slot->seg = seg;
 	slot->mq_handle = shm_mq_attach(mq, seg, NULL);
@@ -616,16 +642,21 @@ redo_parallel_worker_main(Datum main_arg)
 	shm_toc    *toc;
 	shm_mq	   *mq;
 	shm_mq_handle *mqh;
+	pg_atomic_uint32 *done;
 
 	seg = dsm_attach(handle);
 	if (seg == NULL)
 		ereport(ERROR,
-				(errmsg("could not attach dynamic shared memory segment for parallel WAL redo worker")));
+				(errmsg("could not attach DSM for parallel redo worker")));
 
 	toc = shm_toc_attach(REDO_PARALLEL_SHM_MAGIC, dsm_segment_address(seg));
 	mq = shm_toc_lookup(toc, REDO_PARALLEL_KEY_MQ, false);
 	shm_mq_set_receiver(mq, MyProc);
 	mqh = shm_mq_attach(mq, seg, NULL);
+	done = shm_toc_lookup(toc, REDO_PARALLEL_KEY_DONE, false);
+
+	/* Auxiliary processes need a resource owner for buffer pin tracking. */
+	CreateAuxProcessResourceOwner();
 
 	for (;;)
 	{
@@ -637,11 +668,21 @@ redo_parallel_worker_main(Datum main_arg)
 
 		if (res == SHM_MQ_SUCCESS)
 		{
-			/*
-			 * TODO (C4b): reconstruct the WAL record and run rm_redo, then
-			 * signal the leader that this record is done.
-			 */
-			continue;
+			DecodedXLogRecord *decoded;
+			XLogReaderState *reader;
+
+			/* Reconstruct the record from the serialized message, wrap it in a
+			 * minimal XLogReaderState, and run rm_redo in this process. */
+			decoded = ReconstructDecodedRecord(NULL, (const char *) data, len);
+			reader = palloc0(sizeof(XLogReaderState));
+			reader->record = decoded;
+			reader->ReadRecPtr = decoded->lsn;
+			reader->EndRecPtr = decoded->next_lsn;
+			GetRmgr(decoded->header.xl_rmid).rm_redo(reader);
+			ReconstructFreeDecodedRecord(decoded);
+			pfree(reader);
+
+			pg_atomic_write_u32(done, 1);
 		}
 		else if (res == SHM_MQ_WOULD_BLOCK)
 		{
@@ -652,14 +693,10 @@ redo_parallel_worker_main(Datum main_arg)
 				ResetLatch(MyLatch);
 		}
 		else
-		{
-			/* SHM_MQ_DETACHED: the leader is done with us. */
-			break;
-		}
+			break;				/* SHM_MQ_DETACHED: leader is done */
 	}
 
 	shm_mq_detach(mqh);
 	dsm_detach(seg);
-
 	proc_exit(0);
 }

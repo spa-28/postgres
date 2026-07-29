@@ -1678,9 +1678,11 @@ RecoveryApplyRecord(XLogReaderState *xlogreader, XLogRecord *record,
 	 * until workers are wired up RedoParallelDispatch() always returns false
 	 * and the leader applies the record itself.
 	 */
-	if (recovery_parallel_workers > 0 && RedoParallelDispatch(xlogreader))
-		return;
-
+	/*
+	 * ApplyWalRecord dispatches parallel-safe records (PAR_BLOCK) to a redo
+	 * worker inside ApplyWalRecord_Redo; at N=0 or for non-parallel records the
+	 * leader applies everything itself.
+	 */
 	ApplyWalRecord(xlogreader, record, replayTLI);
 }
 
@@ -1960,8 +1962,10 @@ PerformWalRecovery(void)
 static void
 ApplyWalRecord_Redo(XLogReaderState *xlogreader, XLogRecord *record)
 {
-	/* Now apply the WAL record itself */
-	GetRmgr(record->xl_rmid).rm_redo(xlogreader);
+	/* Now apply the WAL record itself.  If a redo worker handles it, skip the
+	 * local rm_redo call; the worker modifies the same shared buffers. */
+	if (!RedoParallelDispatch(xlogreader))
+		GetRmgr(record->xl_rmid).rm_redo(xlogreader);
 
 	/*
 	 * After redo, check whether the backup pages associated with the WAL
