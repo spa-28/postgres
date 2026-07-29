@@ -28,6 +28,7 @@
 #include "access/redo_parallel.h"
 #include "access/xlog_internal.h"
 #include "access/xlogreader.h"
+#include "access/xlogutils.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "pgstat.h"
@@ -442,6 +443,13 @@ RedoParallelDispatch(XLogReaderState *record)
 
 	if (recovery_parallel_workers <= 0 || redo_parallel.nworkers <= 0)
 		return false;
+
+	/* Only dispatch during steady-state standby (past initial crash recovery).
+	 * During crash recovery with a large WAL backlog, serial redo avoids the
+	 * per-record dispatch overhead that would make startup too slow. */
+	if (standbyState < STANDBY_SNAPSHOT_READY)
+		return false;
+
 	if (ParallelRedoClassify(record) != PAR_BLOCK)
 		return false;
 
