@@ -467,7 +467,7 @@ RedoParallelDispatch(XLogReaderState *record)
 		if (GetBackgroundWorkerPid(slot->handle, &pid) != BGWH_STARTED)
 			elog(PANIC, "parallel redo worker died during rm_redo");
 		WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-				  100L, 0);
+				  1L, 0);
 		ResetLatch(MyLatch);
 	}
 
