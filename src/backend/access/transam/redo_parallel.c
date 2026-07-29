@@ -6,10 +6,15 @@
  * Single-threaded WAL replay is the main replication/recovery bottleneck: the
  * startup process applies WAL records serially, capped at one core.  This
  * module lets the startup process dispatch certain records to redo worker
- * processes (later phases).  It is built incrementally and is a no-op when
- * recovery_parallel_workers == 0 (the default), so the recovery path is
- * identical to today until explicitly enabled.  See
+ * processes.  It is built incrementally and is a no-op when
+ * recovery_parallel_workers == 0 (the default).  See
  * src/backend/access/transam/parallel_wal_apply_redesign.md for the design.
+ *
+ * Phase C4a: the startup process spawns N redo workers (dynamic background
+ * workers, one DSM + shm_mq per worker, modeled on logical replication's
+ * parallel apply).  No records are dispatched yet: RedoParallelDispatch()
+ * always returns false and the leader applies every record, so behavior is
+ * unchanged.  Workers sit idle on their queue until shutdown.
  *
  * Portions Copyright (c) 2025, PostgreSQL Global Development Group
  *
@@ -23,14 +28,24 @@
 #include "access/redo_parallel.h"
 #include "access/xlog_internal.h"
 #include "access/xlogreader.h"
+#include "miscadmin.h"
+#include "pgstat.h"
+#include "postmaster/bgworker.h"
+#include "storage/dsm.h"
+#include "storage/ipc.h"
+#include "storage/latch.h"
+#include "storage/shm_mq.h"
+#include "storage/shm_toc.h"
+#include "utils/memutils.h"
 
-/*
- * Initialized to the GUC boot value (0).  The GUC machinery keeps this in sync
- * with recovery_parallel_workers.
- */
+/* Magic + toc keys for the per-worker DSM segment. */
+#define REDO_PARALLEL_SHM_MAGIC		0x52454431U	/* "RED1" */
+#define REDO_PARALLEL_KEY_MQ		0
+#define REDO_PARALLEL_QUEUE_SIZE	(16 * 1024)
+
 int			recovery_parallel_workers = 0;
 
-/* How a record may be handled by the parallel-redo dispatcher. */
+/* How a record may be handled by the dispatcher. */
 typedef enum
 {
 	PAR_REJECT,					/* must run in the leader, with a barrier */
@@ -38,23 +53,23 @@ typedef enum
 	PAR_BLOCK,					/* candidate for a redo worker */
 } ParallelRedoClass;
 
+/* Leader-side state for one redo worker. */
+typedef struct RedoWorkerSlot
+{
+	dsm_segment *seg;
+	shm_mq_handle *mq_handle;
+	BackgroundWorkerHandle *handle;
+} RedoWorkerSlot;
+
+static struct
+{
+	int			nworkers;
+	RedoWorkerSlot *slots;		/* [nworkers], NULL entries are not running */
+} redo_parallel = {0, NULL};
+
 /*
- * Classify a WAL record for parallel redo, without running rm_redo().  We look
- * only at the decoded record's header and block references, both available
- * before apply.
- *
- * PAR_REJECT: global/state rmgrs (must run serially and act as a barrier),
- * any full-page-image record (must precede its incremental updates), any
- * multi-block record (touches >1 block), or any record with no block
- * references to classify by.
- *
- * PAR_BLOCK: a small allowlist of single-block HEAP records with no FPI
- * (INSERT/DELETE/HOT_UPDATE).  These are the only records a worker may apply
- * in the first parallel phase.
- *
- * PAR_SERIAL: block-referencing records not yet allowlisted (HEAP2, indexes,
- * sequences, ...).  The leader applies them, but they don't force a barrier
- * beyond what the block-busy table (later phase) already enforces.
+ * Classify a WAL record for parallel redo, without running rm_redo().  See
+ * redo_parallel.h / the design doc for the policy.
  */
 static ParallelRedoClass
 ParallelRedoClassify(XLogReaderState *record)
@@ -71,42 +86,31 @@ ParallelRedoClassify(XLogReaderState *record)
 		rmid == RM_LOGICALMSG_ID)
 		return PAR_REJECT;
 
-	/* Records with no block references cannot be classified by block. */
 	if (!XLogRecHasAnyBlockRefs(record))
 		return PAR_REJECT;
 
-	/* Full-page-image records must precede their incremental updates. */
 	for (block_id = 0; block_id <= XLogRecMaxBlockId(record); block_id++)
 	{
 		if (XLogRecHasBlockImage(record, block_id))
-			return PAR_REJECT;
+			return PAR_REJECT;	/* full-page image must precede updates */
 	}
 
-	/* Multi-block records stay serial in this phase. */
 	if (XLogRecMaxBlockId(record) > 0)
-		return PAR_REJECT;
+		return PAR_REJECT;		/* multi-block: serial in this phase */
 
-	/* Allowlist: single-block HEAP INSERT/DELETE/HOT_UPDATE (no FPI). */
 	if (rmid == RM_HEAP_ID &&
 		(info == XLOG_HEAP_INSERT ||
 		 info == XLOG_HEAP_DELETE ||
 		 info == XLOG_HEAP_HOT_UPDATE))
 		return PAR_BLOCK;
 
-	/* Everything else stays serial for now. */
 	return PAR_SERIAL;
 }
 
-/*
- * Try to dispatch a record to a redo worker.  Until workers are wired up
- * (later phase), every record is applied by the leader, so this always returns
- * false.  Classification is performed already so the dispatch policy is
- * exercised by tests even before workers exist.
- */
 bool
 RedoParallelDispatch(XLogReaderState *record)
 {
-	if (recovery_parallel_workers <= 0)
+	if (recovery_parallel_workers <= 0 || redo_parallel.nworkers <= 0)
 		return false;			/* serial path: leader applies everything */
 
 	(void) ParallelRedoClassify(record);	/* TODO: dispatch PAR_BLOCK records */
@@ -115,17 +119,207 @@ RedoParallelDispatch(XLogReaderState *record)
 }
 
 /*
- * C1/C3 stubs: no shared state or workers yet.  The block-busy table,
- * dispatch queue and worker pool are added in later phases; until then these
- * are no-ops and the main redo loop applies records serially via ApplyWalRecord().
+ * Build the per-worker DSM segment + leader→worker shm_mq, and start a
+ * background worker pointed at it.  Returns false (and cleans up) if the
+ * worker could not be started.
  */
+static bool
+redo_parallel_setup_worker(RedoWorkerSlot *slot)
+{
+	shm_toc_estimator estimator;
+	Size		segsize;
+	Size		queue_size = REDO_PARALLEL_QUEUE_SIZE;
+	dsm_segment *seg;
+	shm_toc    *toc;
+	shm_mq	   *mq;
+	BackgroundWorker bgw;
+	BgwHandleStatus status;
+	pid_t		pid;
+
+	shm_toc_initialize_estimator(&estimator);
+	shm_toc_estimate_chunk(&estimator, queue_size);
+	shm_toc_estimate_keys(&estimator, 1);
+	segsize = shm_toc_estimate(&estimator);
+
+	seg = dsm_create(segsize, 0);
+	toc = shm_toc_create(REDO_PARALLEL_SHM_MAGIC, dsm_segment_address(seg),
+						 segsize);
+	mq = shm_mq_create(shm_toc_allocate(toc, queue_size), queue_size);
+	shm_toc_insert(toc, REDO_PARALLEL_KEY_MQ, mq);
+	shm_mq_set_sender(mq, MyProc);
+
+	slot->seg = seg;
+	slot->mq_handle = shm_mq_attach(mq, seg, NULL);
+
+	memset(&bgw, 0, sizeof(bgw));
+	bgw.bgw_flags = BGWORKER_SHMEM_ACCESS;
+	bgw.bgw_start_time = BgWorkerStart_ConsistentState;
+	strlcpy(bgw.bgw_library_name, "postgres", MAXPGPATH);
+	strlcpy(bgw.bgw_function_name, "redo_parallel_worker_main", BGW_MAXLEN);
+	strlcpy(bgw.bgw_name, "parallel WAL redo worker", BGW_MAXLEN);
+	strlcpy(bgw.bgw_type, "parallel WAL redo worker", BGW_MAXLEN);
+	bgw.bgw_restart_time = BGW_NEVER_RESTART;
+	bgw.bgw_notify_pid = MyProcPid;
+	bgw.bgw_main_arg = UInt64GetDatum(dsm_segment_handle(seg));
+
+	if (!RegisterDynamicBackgroundWorker(&bgw, &slot->handle))
+	{
+		shm_mq_detach(slot->mq_handle);
+		dsm_detach(seg);
+		slot->seg = NULL;
+		slot->mq_handle = NULL;
+		slot->handle = NULL;
+		return false;
+	}
+
+	/* Wait until the worker has attached (or failed to start). */
+	status = WaitForBackgroundWorkerStartup(slot->handle, &pid);
+	if (status != BGWH_STARTED)
+		return false;
+
+	return true;
+}
+
 void
 RedoParallelInit(int nworkers)
 {
-	(void) nworkers;
+	int			i;
+	int			started = 0;
+
+	if (nworkers <= 0)
+		return;
+
+	redo_parallel.nworkers = nworkers;
+	redo_parallel.slots = palloc0(sizeof(RedoWorkerSlot) * nworkers);
+
+	for (i = 0; i < nworkers; i++)
+	{
+		if (redo_parallel_setup_worker(&redo_parallel.slots[i]))
+			started++;
+		else
+			elog(WARNING, "could not start parallel WAL redo worker %d/%d",
+				 i + 1, nworkers);
+	}
+
+	if (started == 0)
+	{
+		/* No workers at all: fall back fully to serial redo. */
+		pfree(redo_parallel.slots);
+		redo_parallel.slots = NULL;
+		redo_parallel.nworkers = 0;
+	}
+	else if (started < nworkers)
+		elog(LOG, "started %d/%d parallel WAL redo workers", started, nworkers);
+	else
+		elog(LOG, "started %d parallel WAL redo workers", nworkers);
+}
+
+/*
+ * Wait for a worker (identified by its slot) to stop, polling its pid.
+ */
+static void
+redo_parallel_wait_worker_stopped(BackgroundWorkerHandle *handle)
+{
+	for (;;)
+	{
+		BgwHandleStatus status;
+		pid_t		pid;
+
+		status = GetBackgroundWorkerPid(handle, &pid);
+		if (status == BGWH_STOPPED)
+			break;
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 100L, 0);
+		ResetLatch(MyLatch);
+	}
 }
 
 void
 RedoParallelShutdown(void)
 {
+	int			i;
+
+	if (redo_parallel.nworkers <= 0)
+		return;
+
+	for (i = 0; i < redo_parallel.nworkers; i++)
+	{
+		RedoWorkerSlot *slot = &redo_parallel.slots[i];
+
+		/*
+		 * Detaching the leader→worker queue makes the worker's next
+		 * shm_mq_receive() return SHM_MQ_DETACHED, so it exits its idle loop.
+		 */
+		if (slot->mq_handle)
+			shm_mq_detach(slot->mq_handle);
+		if (slot->handle)
+			redo_parallel_wait_worker_stopped(slot->handle);
+		if (slot->seg)
+			dsm_detach(slot->seg);
+	}
+
+	pfree(redo_parallel.slots);
+	redo_parallel.slots = NULL;
+	redo_parallel.nworkers = 0;
+}
+
+/*
+ * Background-worker entry point for a redo worker.  Attaches its DSM segment
+ * and waits on its leader→worker queue.  In this phase the leader never sends
+ * anything, so the worker just waits until the leader detaches the queue
+ * (SHM_MQ_DETACHED), then exits.
+ */
+void
+redo_parallel_worker_main(Datum main_arg)
+{
+	dsm_handle handle = (dsm_handle) DatumGetUInt64(main_arg);
+	dsm_segment *seg;
+	shm_toc    *toc;
+	shm_mq	   *mq;
+	shm_mq_handle *mqh;
+
+	seg = dsm_attach(handle);
+	if (seg == NULL)
+		ereport(ERROR,
+				(errmsg("could not attach dynamic shared memory segment for parallel WAL redo worker")));
+
+	toc = shm_toc_attach(REDO_PARALLEL_SHM_MAGIC, dsm_segment_address(seg));
+	mq = shm_toc_lookup(toc, REDO_PARALLEL_KEY_MQ, false);
+	shm_mq_set_receiver(mq, MyProc);
+	mqh = shm_mq_attach(mq, seg, NULL);
+
+	for (;;)
+	{
+		Size		len;
+		void	   *data;
+		shm_mq_result res;
+
+		res = shm_mq_receive(mqh, &len, &data, true);
+
+		if (res == SHM_MQ_SUCCESS)
+		{
+			/* TODO (C4b): reconstruct the WAL record and run rm_redo, then
+			 * signal the leader that this record is done. */
+			continue;
+		}
+		else if (res == SHM_MQ_WOULD_BLOCK)
+		{
+			int			rc;
+
+			rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, -1, 0);
+			if (rc & WL_LATCH_SET)
+				ResetLatch(MyLatch);
+		}
+		else
+		{
+			/* SHM_MQ_DETACHED: the leader is done with us. */
+			break;
+		}
+	}
+
+	shm_mq_detach(mqh);
+	dsm_detach(seg);
+
+	proc_exit(0);
 }

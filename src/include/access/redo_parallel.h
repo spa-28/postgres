@@ -15,6 +15,8 @@
 #include "postgres.h"
 
 #include "access/xlogreader.h"
+#include "storage/dsm.h"
+#include "storage/shm_mq.h"
 
 /*
  * recovery_parallel_workers: number of parallel WAL redo workers the startup
@@ -31,10 +33,16 @@ extern void RedoParallelShutdown(void);
 /*
  * Try to hand the given record to a parallel redo worker.  Returns true if a
  * worker will apply it (so the leader must skip its own ApplyWalRecord() for
- * this record), false if the leader must apply it itself.  At N=0, or while a
- * record is not yet dispatchable (until later phases wire up workers), this
- * always returns false and the leader applies everything serially.
+ * this record), false if the leader must apply it itself.  Until record
+ * dispatch is wired up (later phase), always returns false and the leader
+ * applies everything serially; the workers stay idle.
  */
 extern bool RedoParallelDispatch(XLogReaderState *record);
+
+/*
+ * Background-worker entry point for a redo worker.  Exported so it can be
+ * named in a BackgroundWorker.bgw_function_name.
+ */
+extern void redo_parallel_worker_main(Datum main_arg);
 
 #endif							/* REDO_PARALLEL_H */
