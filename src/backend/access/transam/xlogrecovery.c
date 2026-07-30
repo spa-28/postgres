@@ -3719,6 +3719,14 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 	TimestampTz now;
 	bool		streaming_reply_sent = false;
 
+	/*
+	 * We are about to block waiting for more WAL, i.e. the startup process has
+	 * caught up to the end of what is available.  Flush any in-flight parallel
+	 * redo so lastReplayedEndRecPtr is current (otherwise records a worker has
+	 * finished would stay unpublished until the next barrier).  No-op at N=0.
+	 */
+	RedoParallelDrainAll();
+
 	/*-------
 	 * Standby mode is implemented by a state machine:
 	 *
