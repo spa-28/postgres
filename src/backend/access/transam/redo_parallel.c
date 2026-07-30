@@ -489,9 +489,27 @@ redo_parallel_dispatch_to_slot(int slotno, XLogReaderState *record,
 
 	initStringInfo(&msg);
 	SerializeWalRecord(record, &msg);
-	if (shm_mq_send(slot->mq_handle, msg.len, msg.data, false, false)
-		!= SHM_MQ_SUCCESS)
-		elog(PANIC, "parallel redo worker unavailable while dispatching rm_redo");
+
+	/*
+	 * Non-blocking send with retry, mirroring logical replication's parallel
+	 * apply.  force_flush=true is essential: shm_mq otherwise batches the write
+	 * in mqh_send_pending and never wakes the receiver until the ring fills.
+	 */
+	for (;;)
+	{
+		shm_mq_result sr = shm_mq_send(slot->mq_handle, msg.len, msg.data,
+									   true, true);
+
+		if (sr == SHM_MQ_SUCCESS)
+			break;
+		if (sr == SHM_MQ_DETACHED)
+			elog(PANIC, "parallel redo worker detached during rm_redo dispatch");
+		/* SHM_MQ_WOULD_BLOCK: ring full (worker behind); brief wait, retry */
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 1L, 0);
+		ResetLatch(MyLatch);
+	}
 	pfree(msg.data);
 
 	Assert(redo_parallel.qcount < redo_parallel.nworkers);
