@@ -841,6 +841,14 @@ redo_parallel_worker_main(Datum main_arg)
 	/* Auxiliary processes need a resource owner for buffer pin tracking. */
 	CreateAuxProcessResourceOwner();
 
+	/*
+	 * We run rm_redo(), i.e. recovery work, so we must look like a recovery
+	 * process: some redo paths (e.g. relation extension in XLogReadBufferForRedo
+	 * via ExtendBufferedRelTo with EB_SKIP_EXTENSION_LOCK) Assert(InRecovery).
+	 * A background worker is not the startup process, so set it ourselves.
+	 */
+	InRecovery = true;
+
 	for (;;)
 	{
 		Size		len;
