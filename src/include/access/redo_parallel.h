@@ -14,6 +14,7 @@
 
 #include "postgres.h"
 
+#include "access/xlogdefs.h"
 #include "access/xlogreader.h"
 #include "storage/dsm.h"
 #include "storage/shm_mq.h"
@@ -26,18 +27,55 @@
  */
 extern PGDLLIMPORT int recovery_parallel_workers;
 
+/* How a record may be handled by the dispatcher. */
+typedef enum
+{
+	PAR_REJECT,					/* global/state rmgr: leader only, barrier */
+	PAR_SERIAL,					/* leader applies; drain-all barrier first */
+	PAR_BLOCK,					/* candidate for an async redo worker */
+} ParallelRedoClass;
+
 /* Set up / tear down the parallel-redo machinery around the main redo loop. */
 extern void RedoParallelInit(int nworkers);
 extern void RedoParallelShutdown(void);
 
+/* True when at least one redo worker is running (else the leader is serial). */
+extern bool RedoParallelActive(void);
+
 /*
- * Try to hand the given record to a parallel redo worker.  Returns true if a
- * worker will apply it (so the leader must skip its own ApplyWalRecord() for
- * this record), false if the leader must apply it itself.  Until record
- * dispatch is wired up (later phase), always returns false and the leader
- * applies everything serially; the workers stay idle.
+ * Classify a WAL record without running rm_redo().  Safe to call in any mode;
+ * the leader uses it to choose between the parallel and serial apply paths.
  */
-extern bool RedoParallelDispatch(XLogReaderState *record);
+extern ParallelRedoClass RedoParallelClassify(XLogReaderState *record);
+
+/*
+ * Leader-side Post-apply step, run in strict WAL order once a record (and all
+ * before it) is fully applied: publishes lastReplayedEndRecPtr, wakes
+ * walsenders, checks recovery consistency.  The leader registers its
+ * implementation via RedoParallelSetPostCallback(); the dispatcher calls it as
+ * a completed contiguous prefix drains from the in-flight queue.
+ */
+typedef void (*RedoPostCallback) (XLogRecPtr read_ptr, XLogRecPtr end_ptr,
+								  TimeLineID tli, bool switched_tli);
+extern void RedoParallelSetPostCallback(RedoPostCallback cb);
+
+/*
+ * Hand a PAR_BLOCK record to a free, non-conflicting redo worker and return
+ * (the worker applies rm_redo asynchronously).  The record's Post-apply step is
+ * queued and runs later, in WAL order, during a drain.  If no worker is free or
+ * the record's relfilenode is already in flight, drains in-flight records from
+ * the head (preserving Post order) until a slot frees up -- this serializes
+ * same-relation records while letting different relations run concurrently.
+ * Caller must already have run the Pre-apply step for this record.
+ */
+extern void RedoParallelDispatchAsync(XLogReaderState *record,
+									  TimeLineID tli, bool switched_tli);
+
+/* Run Post-apply for every in-flight record now (wait for each).  A barrier. */
+extern void RedoParallelDrainAll(void);
+
+/* Run Post-apply for any in-flight records already finished (non-blocking). */
+extern void RedoParallelDrainPrefix(void);
 
 /*
  * Background-worker entry point for a redo worker.  Exported so it can be

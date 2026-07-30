@@ -6,15 +6,19 @@
  * Single-threaded WAL replay is the main replication/recovery bottleneck: the
  * startup process applies WAL records serially, capped at one core.  This
  * module lets the startup process dispatch certain records to redo worker
- * processes.  It is built incrementally and is a no-op when
- * recovery_parallel_workers == 0 (the default).  See
+ * processes.  It is a no-op when recovery_parallel_workers == 0 (the default):
+ * the leader applies every record itself and the behavior is unchanged.  See
  * src/backend/access/transam/parallel_wal_apply_redesign.md for the design.
  *
- * Phase C4a: the startup process spawns N redo workers (dynamic background
+ * Pipeline (C5): the startup process spawns N redo workers (dynamic background
  * workers, one DSM + shm_mq per worker, modeled on logical replication's
- * parallel apply).  No records are dispatched yet: RedoParallelDispatch()
- * always returns false and the leader applies every record, so behavior is
- * unchanged.  Workers sit idle on their queue until shutdown.
+ * parallel apply).  The leader runs each record's Pre-apply inline, in WAL
+ * order, then hands PAR_BLOCK records (single-block HEAP INSERT/DELETE/
+ * HOT_UPDATE) to a free worker for rm_redo(); the record's Post-apply is queued
+ * and runs later, in WAL order, once it reaches the head of a completed
+ * contiguous prefix.  Everything else is a barrier that drains in-flight work
+ * first.  This bounds in-flight records to N and serializes same-relation
+ * records while different relations redo concurrently.
  *
  * Portions Copyright (c) 2025, PostgreSQL Global Development Group
  *
@@ -27,6 +31,7 @@
 #include "access/heapam_xlog.h"
 #include "access/redo_parallel.h"
 #include "access/xlog_internal.h"
+#include "access/xlogrecord.h"
 #include "access/xlogreader.h"
 #include "access/xlogutils.h"
 #include "lib/stringinfo.h"
@@ -35,6 +40,7 @@
 #include "postmaster/bgworker.h"
 #include "storage/bufmgr.h"
 #include "storage/dsm.h"
+#include "storage/relfilelocator.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/shm_mq.h"
@@ -50,14 +56,6 @@
 
 int			recovery_parallel_workers = 0;
 
-/* How a record may be handled by the dispatcher. */
-typedef enum
-{
-	PAR_REJECT,					/* must run in the leader, with a barrier */
-	PAR_SERIAL,					/* leader applies; no extra barrier needed */
-	PAR_BLOCK,					/* candidate for a redo worker */
-}			ParallelRedoClass;
-
 /* Leader-side state for one redo worker. */
 typedef struct RedoWorkerSlot
 {
@@ -65,20 +63,41 @@ typedef struct RedoWorkerSlot
 	shm_mq_handle *mq_handle;
 	pg_atomic_uint32 *done;
 	BackgroundWorkerHandle *handle;
+	bool		busy;			/* a record is in flight (not yet Post-applied) */
 }			RedoWorkerSlot;
+
+/*
+ * One queued record between its Pre-apply (done inline by the leader, in WAL
+ * order) and its Post-apply (deferred until the record reaches the head of a
+ * completed contiguous prefix).  At most nworkers of these exist at once, since
+ * each consumes a worker slot.
+ */
+typedef struct RedoQueueEntry
+{
+	XLogRecPtr	read_ptr;
+	XLogRecPtr	end_ptr;
+	TimeLineID	tli;
+	bool		switched_tli;
+	RelFileLocator rlocator;	/* relfilenode identity, for conflict detection */
+	int			worker_slot;	/* index into redo_parallel.slots[] */
+}			RedoQueueEntry;
 
 static struct
 {
 	int			nworkers;
 	RedoWorkerSlot *slots;		/* [nworkers], NULL entries are not running */
-}			redo_parallel = {0, NULL};
+	RedoPostCallback post_cb;	/* leader's Post-apply step, run in WAL order */
+	RedoQueueEntry *queue;		/* FIFO ring of in-flight records */
+	int			qhead;			/* index of the head entry */
+	int			qcount;			/* number of entries in the ring */
+}			redo_parallel = {0, NULL, NULL, NULL, 0, 0};
 
 /*
  * Classify a WAL record for parallel redo, without running rm_redo().  See
  * redo_parallel.h / the design doc for the policy.
  */
-static ParallelRedoClass
-ParallelRedoClassify(XLogReaderState *record)
+ParallelRedoClass
+RedoParallelClassify(XLogReaderState *record)
 {
 	RmgrId		rmid = XLogRecGetRmid(record);
 	uint8		info = XLogRecGetInfo(record) & ~XLR_INFO_MASK;
@@ -91,6 +110,15 @@ ParallelRedoClassify(XLogReaderState *record)
 		rmid == RM_COMMIT_TS_ID || rmid == RM_REPLORIGIN_ID ||
 		rmid == RM_LOGICALMSG_ID)
 		return PAR_REJECT;
+
+	/*
+	 * A record that requests backup-page consistency verification must run in
+	 * the leader so verifyBackupPageConsistency() can compare images.  (Such
+	 * records usually also carry a full-page image, which is REJECT below; this
+	 * guard keeps things correct if that ever changes.)
+	 */
+	if (XLogRecGetInfo(record) & XLR_CHECK_CONSISTENCY)
+		return PAR_SERIAL;
 
 	if (!XLogRecHasAnyBlockRefs(record))
 		return PAR_REJECT;
@@ -182,92 +210,6 @@ SerializeWalRecord(XLogReaderState *record, StringInfo buf)
 	memcpy(&(dst), p, sizeof(type)); \
 	p += sizeof(type); \
 } while (0)
-
-/*
- * Deserialize a message produced by SerializeWalRecord and Assert that it
- * matches the original record.  Pure validation in this phase (no worker rm_redo).
- */
-static void
-DeserializeAndVerifyWalRecord(XLogReaderState *record, const char *msg, Size len)
-{
-	const char *p = msg;
-	const char *end = msg + len;
-	RmgrId		rmid;
-	uint8		info;
-	TransactionId xid;
-	XLogRecPtr	read_ptr;
-	XLogRecPtr	end_ptr;
-	Size		main_len;
-	int			max_block_id;
-	int			block_id;
-
-	REDO_COPY(rmid, RmgrId);
-	REDO_COPY(info, uint8);
-	REDO_COPY(xid, TransactionId);
-	REDO_COPY(read_ptr, XLogRecPtr);
-	REDO_COPY(end_ptr, XLogRecPtr);
-	REDO_COPY(main_len, Size);
-	REDO_COPY(max_block_id, int);
-
-	Assert(rmid == XLogRecGetRmid(record));
-	Assert(info == XLogRecGetInfo(record));
-	Assert(xid == XLogRecGetXid(record));
-	Assert(read_ptr == record->ReadRecPtr);
-	Assert(end_ptr == record->EndRecPtr);
-	Assert(main_len == XLogRecGetDataLen(record));
-
-	Assert(end - p >= (ptrdiff_t) main_len);
-	Assert(memcmp(p, XLogRecGetData(record), main_len) == 0);
-	p += main_len;
-
-	for (block_id = 0; block_id <= max_block_id; block_id++)
-	{
-		RelFileLocator rlocator;
-		ForkNumber	forknum;
-		BlockNumber blkno;
-		RelFileLocator orig_rlocator;
-		ForkNumber	orig_forknum;
-		BlockNumber orig_blkno;
-		uint8		present;
-
-		REDO_COPY(present, uint8);
-		if (present)
-		{
-			Size		orig_data_len = 0;
-			char	   *orig_data;
-			uint8		has_data;
-
-			REDO_COPY(rlocator, RelFileLocator);
-			REDO_COPY(forknum, ForkNumber);
-			REDO_COPY(blkno, BlockNumber);
-			Assert(XLogRecHasBlockRef(record, block_id));
-			XLogRecGetBlockTag(record, block_id,
-							   &orig_rlocator, &orig_forknum, &orig_blkno);
-			Assert(memcmp(&rlocator, &orig_rlocator,
-						  sizeof(RelFileLocator)) == 0);
-			Assert(forknum == orig_forknum);
-			Assert(blkno == orig_blkno);
-
-			REDO_COPY(has_data, uint8);
-			orig_data = XLogRecGetBlockData(record, block_id, &orig_data_len);
-			if (has_data)
-			{
-				Size		data_len;
-
-				REDO_COPY(data_len, Size);
-				Assert(orig_data != NULL);
-				Assert(data_len == orig_data_len);
-				Assert(memcmp(p, orig_data, data_len) == 0);
-				p += data_len;
-			}
-			else
-				Assert(orig_data == NULL);
-		}
-		else
-			Assert(!XLogRecHasBlockRef(record, block_id));
-	}
-	Assert(p == end);
-}
 
 /*
  * Rebuild a DecodedXLogRecord from a serialized message, exactly as a redo
@@ -435,39 +377,106 @@ ReconstructFreeDecodedRecord(DecodedXLogRecord *d)
 }
 
 bool
-RedoParallelDispatch(XLogReaderState *record)
+RedoParallelActive(void)
 {
-	RedoWorkerSlot *slot;
+	return redo_parallel.nworkers > 0;
+}
+
+void
+RedoParallelSetPostCallback(RedoPostCallback cb)
+{
+	redo_parallel.post_cb = cb;
+}
+
+/* First worker slot with no in-flight record, or -1 if all are busy. */
+static int
+find_free_slot(void)
+{
+	int			i;
+
+	for (i = 0; i < redo_parallel.nworkers; i++)
+	{
+		if (!redo_parallel.slots[i].busy)
+			return i;
+	}
+	return -1;
+}
+
+/*
+ * Does any in-flight record touch the same relfilenode?  Two records on the
+ * same relation must be redone in WAL order, so a conflict forces a drain.
+ * ponytail: relation-level (not per-block) is conservative but simplest at
+ * small N; relax to per-block if a contended relation becomes the ceiling.
+ */
+static bool
+redo_parallel_has_conflict(const RelFileLocator *rlocator)
+{
+	int			i;
+
+	for (i = 0; i < redo_parallel.qcount; i++)
+	{
+		int			idx = (redo_parallel.qhead + i) % redo_parallel.nworkers;
+		RedoQueueEntry *e = &redo_parallel.queue[idx];
+
+		if (memcmp(&e->rlocator, rlocator, sizeof(RelFileLocator)) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Serialize the record and hand it to a free worker slot, then enqueue its
+ * Post-apply entry.  Caller verified the slot is free and non-conflicting.
+ */
+static void
+redo_parallel_dispatch_to_slot(int slotno, XLogReaderState *record,
+							   TimeLineID tli, bool switched_tli,
+							   const RelFileLocator *rlocator)
+{
+	RedoWorkerSlot *slot = &redo_parallel.slots[slotno];
 	StringInfoData msg;
-	shm_mq_result res;
+	int			idx;
+	RedoQueueEntry *e;
 
-	if (recovery_parallel_workers <= 0 || redo_parallel.nworkers <= 0)
-		return false;
-
-	/* Only dispatch during steady-state standby (past initial crash recovery).
-	 * During crash recovery with a large WAL backlog, serial redo avoids the
-	 * per-record dispatch overhead that would make startup too slow. */
-	if (standbyState < STANDBY_SNAPSHOT_READY)
-		return false;
-
-	if (ParallelRedoClassify(record) != PAR_BLOCK)
-		return false;
-
-	/* Serial dispatch to worker[0] for now. */
-	slot = &redo_parallel.slots[0];
-	if (!slot->mq_handle || !slot->done)
-		return false;
+	Assert(redo_parallel.post_cb != NULL);
+	pg_atomic_write_u32(slot->done, 0);
 
 	initStringInfo(&msg);
 	SerializeWalRecord(record, &msg);
-	pg_atomic_write_u32(slot->done, 0);
-
-	res = shm_mq_send(slot->mq_handle, msg.len, msg.data, false, false);
+	if (shm_mq_send(slot->mq_handle, msg.len, msg.data, false, false)
+		!= SHM_MQ_SUCCESS)
+		elog(PANIC, "parallel redo worker unavailable while dispatching rm_redo");
 	pfree(msg.data);
-	if (res != SHM_MQ_SUCCESS)
-		return false;			/* fallback: leader applies */
 
-	/* Wait for worker to finish (poll — no cross-process latch needed). */
+	Assert(redo_parallel.qcount < redo_parallel.nworkers);
+	idx = (redo_parallel.qhead + redo_parallel.qcount) % redo_parallel.nworkers;
+	e = &redo_parallel.queue[idx];
+	e->read_ptr = record->ReadRecPtr;
+	e->end_ptr = record->EndRecPtr;
+	e->tli = tli;
+	e->switched_tli = switched_tli;
+	e->rlocator = *rlocator;
+	e->worker_slot = slotno;
+	redo_parallel.qcount++;
+
+	slot->busy = true;
+}
+
+/*
+ * Wait for the head (oldest) in-flight record's worker to finish, then run its
+ * Post-apply in WAL order and release its slot.  Enforces the serial-prefix
+ * invariant: Post runs only over a completed contiguous prefix.
+ */
+static void
+redo_parallel_drain_one(void)
+{
+	RedoQueueEntry *e;
+	RedoWorkerSlot *slot;
+
+	Assert(redo_parallel.qcount > 0);
+	e = &redo_parallel.queue[redo_parallel.qhead];
+	slot = &redo_parallel.slots[e->worker_slot];
+
 	while (pg_atomic_read_u32(slot->done) == 0)
 	{
 		pid_t		pid;
@@ -478,11 +487,70 @@ RedoParallelDispatch(XLogReaderState *record)
 				  1L, 0);
 		ResetLatch(MyLatch);
 	}
-
 	if (pg_atomic_read_u32(slot->done) != 1)
 		elog(PANIC, "parallel redo worker reported error during rm_redo");
 
-	return true;				/* worker applied rm_redo */
+	redo_parallel.post_cb(e->read_ptr, e->end_ptr, e->tli, e->switched_tli);
+
+	slot->busy = false;
+	redo_parallel.qhead = (redo_parallel.qhead + 1) % redo_parallel.nworkers;
+	redo_parallel.qcount--;
+}
+
+void
+RedoParallelDrainPrefix(void)
+{
+	while (redo_parallel.qcount > 0)
+	{
+		RedoQueueEntry *e = &redo_parallel.queue[redo_parallel.qhead];
+		RedoWorkerSlot *slot = &redo_parallel.slots[e->worker_slot];
+
+		if (pg_atomic_read_u32(slot->done) != 1)
+			break;				/* head not finished: stop, preserve order */
+		redo_parallel.post_cb(e->read_ptr, e->end_ptr, e->tli, e->switched_tli);
+		slot->busy = false;
+		redo_parallel.qhead = (redo_parallel.qhead + 1) % redo_parallel.nworkers;
+		redo_parallel.qcount--;
+	}
+}
+
+void
+RedoParallelDrainAll(void)
+{
+	while (redo_parallel.qcount > 0)
+		redo_parallel_drain_one();
+}
+
+void
+RedoParallelDispatchAsync(XLogReaderState *record, TimeLineID tli,
+						  bool switched_tli)
+{
+	RelFileLocator rlocator;
+
+	Assert(redo_parallel.post_cb != NULL);
+
+	/* PAR_BLOCK guarantees exactly one block reference, at index 0. */
+	XLogRecGetBlockTag(record, 0, &rlocator, NULL, NULL);
+
+	/*
+	 * Dispatch to a free, non-conflicting worker.  If none is available, drain
+	 * the oldest in-flight record (which frees a slot and, eventually, clears a
+	 * same-relation conflict) and retry.  In-flight work is bounded by nworkers
+	 * records; same-relation records serialize while different relations redo
+	 * concurrently.
+	 */
+	for (;;)
+	{
+		int			slot = find_free_slot();
+
+		if (slot >= 0 && !redo_parallel_has_conflict(&rlocator))
+		{
+			redo_parallel_dispatch_to_slot(slot, record, tli, switched_tli,
+										   &rlocator);
+			return;
+		}
+		redo_parallel_drain_one();
+	}
 }
 
 /*
@@ -525,7 +593,16 @@ redo_parallel_setup_worker(RedoWorkerSlot * slot)
 
 	memset(&bgw, 0, sizeof(bgw));
 	bgw.bgw_flags = BGWORKER_SHMEM_ACCESS;
-	bgw.bgw_start_time = BgWorkerStart_ConsistentState;
+	/*
+	 * Start as soon as the postmaster is up, not at consistent state: the
+	 * leader blocks in WaitForBackgroundWorkerStartup() inside RedoParallelInit,
+	 * which runs before the redo loop, so a worker gated on consistent state
+	 * would never start during crash recovery (consistent state is only reached
+	 * at the *end* of redo) and deadlock.  The worker idles on its queue until
+	 * the leader dispatches records, which only happens in steady-state standby
+	 * (see the standbyState gate in RecoveryApplyRecord).
+	 */
+	bgw.bgw_start_time = BgWorkerStart_PostmasterStart;
 	strlcpy(bgw.bgw_library_name, "postgres", MAXPGPATH);
 	strlcpy(bgw.bgw_function_name, "redo_parallel_worker_main", BGW_MAXLEN);
 	strlcpy(bgw.bgw_name, "parallel WAL redo worker", BGW_MAXLEN);
@@ -561,12 +638,15 @@ RedoParallelInit(int nworkers)
 	if (nworkers <= 0)
 		return;
 
-	redo_parallel.nworkers = nworkers;
 	redo_parallel.slots = palloc0(sizeof(RedoWorkerSlot) * nworkers);
 
+	/*
+	 * Start workers, compacting successfully started ones to the front so
+	 * slots[0..nworkers-1] are all live (a partially started pool still works).
+	 */
 	for (i = 0; i < nworkers; i++)
 	{
-		if (redo_parallel_setup_worker(&redo_parallel.slots[i]))
+		if (redo_parallel_setup_worker(&redo_parallel.slots[started]))
 			started++;
 		else
 			elog(WARNING, "could not start parallel WAL redo worker %d/%d",
@@ -579,8 +659,15 @@ RedoParallelInit(int nworkers)
 		pfree(redo_parallel.slots);
 		redo_parallel.slots = NULL;
 		redo_parallel.nworkers = 0;
+		return;
 	}
-	else if (started < nworkers)
+
+	redo_parallel.nworkers = started;
+	redo_parallel.queue = palloc0(sizeof(RedoQueueEntry) * started);
+	redo_parallel.qhead = 0;
+	redo_parallel.qcount = 0;
+
+	if (started < nworkers)
 		elog(LOG, "started %d/%d parallel WAL redo workers", started, nworkers);
 	else
 		elog(LOG, "started %d parallel WAL redo workers", nworkers);
@@ -615,6 +702,10 @@ RedoParallelShutdown(void)
 	if (redo_parallel.nworkers <= 0)
 		return;
 
+	/* Flush any records still in flight so their Post-apply (and LSN
+	 * publication) completes in WAL order before recovery ends. */
+	RedoParallelDrainAll();
+
 	for (i = 0; i < redo_parallel.nworkers; i++)
 	{
 		RedoWorkerSlot *slot = &redo_parallel.slots[i];
@@ -633,14 +724,21 @@ RedoParallelShutdown(void)
 
 	pfree(redo_parallel.slots);
 	redo_parallel.slots = NULL;
+	pfree(redo_parallel.queue);
+	redo_parallel.queue = NULL;
+	redo_parallel.qhead = 0;
+	redo_parallel.qcount = 0;
 	redo_parallel.nworkers = 0;
 }
 
 /*
- * Background-worker entry point for a redo worker.  Attaches its DSM segment
- * and waits on its leader→worker queue.  In this phase the leader never sends
- * anything, so the worker just waits until the leader detaches the queue
- * (SHM_MQ_DETACHED), then exits.
+ * Background-worker entry point for a redo worker.  Attaches its DSM segment and
+ * loops receiving serialized records from the leader: reconstruct each one,
+ * run rm_redo() in this process, then signal completion via the shared "done"
+ * flag so the leader can publish the record's LSN in WAL order.  The leader
+ * detaches the queue (SHM_MQ_DETACHED) to make us exit at shutdown.  rm_redo
+ * errors escalate here and kill the worker; the leader notices (the record's
+ * done flag never reaches 1) and PANICs, never publishing past it.
  */
 void
 redo_parallel_worker_main(Datum main_arg)

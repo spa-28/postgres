@@ -392,6 +392,11 @@ static bool recoveryStopAfter;
 
 /* prototypes for local functions */
 static void ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *replayTLI);
+static void ApplyWalRecord_Pre(XLogReaderState *xlogreader, XLogRecord *record,
+							   TimeLineID *replayTLI, bool *switched_tli);
+static void ApplyWalRecord_Redo(XLogReaderState *xlogreader, XLogRecord *record);
+static void ApplyWalRecord_Post(XLogRecPtr read_ptr, XLogRecPtr end_ptr,
+								TimeLineID tli, bool switched_tli);
 
 static void EnableStandbyMode(void);
 static void readRecoverySignalFile(void);
@@ -1664,26 +1669,78 @@ ShutdownWalRecovery(void)
 }
 
 /*
- * Apply one WAL record, via the parallel-redo dispatcher when enabled, or
- * directly (serially) otherwise.  At recovery_parallel_workers == 0 this is
- * exactly ApplyWalRecord(); when > 0 the dispatcher (added in later phases)
- * may hand parallel-safe records to workers and apply the rest itself.
+ * Apply one WAL record, via the parallel-redo pipeline when enabled, or directly
+ * (serially) otherwise.
+ *
+ * At recovery_parallel_workers == 0 (or no workers started, or not yet in
+ * steady-state standby) this is exactly the serial ApplyWalRecord(): Pre →
+ * rm_redo → Post, all inline, in WAL order.
+ *
+ * When parallel redo is active, PAR_BLOCK records (single-block HEAP
+ * INSERT/DELETE/HOT_UPDATE) run rm_redo() in a worker while their Post-apply is
+ * deferred until they reach the head of a completed contiguous prefix.
+ * Everything else is a barrier: the leader drains all in-flight work first, then
+ * applies the record inline.  Pre-apply always runs in the leader, in WAL order.
+ * The serial-prefix invariant -- lastReplayedEndRecPtr is published only over a
+ * contiguous replayed prefix -- is upheld by the drain in redo_parallel.c.
  */
 static inline void
 RecoveryApplyRecord(XLogReaderState *xlogreader, XLogRecord *record,
 					TimeLineID *replayTLI)
 {
-	/*
-	 * When parallel redo is enabled, try to hand the record to a worker;
-	 * until workers are wired up RedoParallelDispatch() always returns false
-	 * and the leader applies the record itself.
-	 */
-	/*
-	 * ApplyWalRecord dispatches parallel-safe records (PAR_BLOCK) to a redo
-	 * worker inside ApplyWalRecord_Redo; at N=0 or for non-parallel records the
-	 * leader applies everything itself.
-	 */
-	ApplyWalRecord(xlogreader, record, replayTLI);
+	if (recovery_parallel_workers <= 0 || !RedoParallelActive() ||
+		standbyState < STANDBY_SNAPSHOT_READY)
+	{
+		ApplyWalRecord(xlogreader, record, replayTLI);
+		return;
+	}
+
+	if (RedoParallelClassify(xlogreader) == PAR_BLOCK)
+	{
+		/*
+		 * Dispatch rm_redo to a worker; Post-apply is deferred and runs in WAL
+		 * order on drain.  Pre runs inline first (XID tracking, replayEndRecPtr
+		 * publication) and is independent of buffer redo, so it is safe ahead of
+		 * any in-flight worker.
+		 */
+		bool		switched_tli;
+		ErrorContextCallback errcallback;
+
+		errcallback.callback = rm_redo_error_callback;
+		errcallback.arg = xlogreader;
+		errcallback.previous = error_context_stack;
+		error_context_stack = &errcallback;
+		ApplyWalRecord_Pre(xlogreader, record, replayTLI, &switched_tli);
+		error_context_stack = errcallback.previous;
+
+		RedoParallelDispatchAsync(xlogreader, *replayTLI, switched_tli);
+	}
+	else
+	{
+		/*
+		 * Barrier record (global/state rmgr, multi-block, FPI, ...): drain all
+		 * in-flight work first so this record sees every earlier change, then
+		 * apply it inline, in order.
+		 */
+		bool		switched_tli;
+		ErrorContextCallback errcallback;
+
+		RedoParallelDrainAll();
+
+		errcallback.callback = rm_redo_error_callback;
+		errcallback.arg = xlogreader;
+		errcallback.previous = error_context_stack;
+		error_context_stack = &errcallback;
+		ApplyWalRecord_Pre(xlogreader, record, replayTLI, &switched_tli);
+		ApplyWalRecord_Redo(xlogreader, record);
+		error_context_stack = errcallback.previous;
+
+		ApplyWalRecord_Post(xlogreader->ReadRecPtr, xlogreader->EndRecPtr,
+							*replayTLI, switched_tli);
+	}
+
+	/* Opportunistically publish any records a worker has finished. */
+	RedoParallelDrainPrefix();
 }
 
 /*
@@ -1780,6 +1837,13 @@ PerformWalRecovery(void)
 		RmgrStartup();
 
 		RedoParallelInit(recovery_parallel_workers);
+
+		/*
+		 * Tell the dispatcher how to run a record's Post-apply step in WAL
+		 * order as in-flight records complete.  Set unconditionally (a no-op
+		 * when no workers started); ApplyWalRecord_Post is defined above.
+		 */
+		RedoParallelSetPostCallback(ApplyWalRecord_Post);
 
 		ereport(LOG,
 				(errmsg("redo starts at %X/%X",
@@ -1950,22 +2014,15 @@ PerformWalRecovery(void)
 }
 
 /*
- * Subroutine of PerformWalRecovery, to apply one WAL record.
- */
-/*
  * Apply (redo) one WAL record via its resource manager, and verify backup-page
- * consistency if the record requests it.  This is the part a parallel redo
- * worker will eventually run in its own process; the startup (leader) process
- * owns everything else around it (see ApplyWalRecord).  At N=0 it is called
- * inline by the leader, exactly as before.
+ * consistency if the record requests it.  This is exactly the rm_redo() step
+ * (plus the consistency check) -- the part a parallel redo worker runs in its
+ * own process.  The leader calls it inline for records it applies itself.
  */
 static void
 ApplyWalRecord_Redo(XLogReaderState *xlogreader, XLogRecord *record)
 {
-	/* Now apply the WAL record itself.  If a redo worker handles it, skip the
-	 * local rm_redo call; the worker modifies the same shared buffers. */
-	if (!RedoParallelDispatch(xlogreader))
-		GetRmgr(record->xl_rmid).rm_redo(xlogreader);
+	GetRmgr(record->xl_rmid).rm_redo(xlogreader);
 
 	/*
 	 * After redo, check whether the backup pages associated with the WAL
@@ -1976,17 +2033,18 @@ ApplyWalRecord_Redo(XLogReaderState *xlogreader, XLogRecord *record)
 		verifyBackupPageConsistency(xlogreader);
 }
 
+/*
+ * Pre-apply step for one WAL record: advance nextXid past the record's xid,
+ * handle a timeline switch, publish replayEndRecPtr, register the xid for hot
+ * standby, and run the leader-side XLOG redo.  Runs in the leader, in WAL order,
+ * for every record -- including ones whose rm_redo() a worker will run later.
+ * Sets *switched_tli for the matching Post-apply step.
+ */
 static void
-ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *replayTLI)
+ApplyWalRecord_Pre(XLogReaderState *xlogreader, XLogRecord *record,
+				   TimeLineID *replayTLI, bool *switched_tli)
 {
-	ErrorContextCallback errcallback;
-	bool		switchedTLI = false;
-
-	/* Setup error traceback support for ereport() */
-	errcallback.callback = rm_redo_error_callback;
-	errcallback.arg = xlogreader;
-	errcallback.previous = error_context_stack;
-	error_context_stack = &errcallback;
+	*switched_tli = false;
 
 	/*
 	 * TransamVariables->nextXid must be beyond record's xid.
@@ -2032,7 +2090,7 @@ ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *repl
 
 			/* Following WAL records should be run with new TLI */
 			*replayTLI = newReplayTLI;
-			switchedTLI = true;
+			*switched_tli = true;
 		}
 	}
 
@@ -2058,21 +2116,27 @@ ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *repl
 	 */
 	if (record->xl_rmid == RM_XLOG_ID)
 		xlogrecovery_redo(xlogreader, *replayTLI);
+}
 
-	/* Now apply the WAL record itself, and verify consistency if requested. */
-	ApplyWalRecord_Redo(xlogreader, record);
-
-	/* Pop the error context stack */
-	error_context_stack = errcallback.previous;
-
+/*
+ * Post-apply step for one WAL record, run in WAL order once the record (and all
+ * before it) is fully applied: publish lastReplayedEndRecPtr, wake walsenders,
+ * force a WAL receiver reply if requested, check recovery consistency, and clean
+ * up after a timeline switch.  Takes captured per-record values so it can run
+ * later, from the parallel pipeline's drain, without the caller's XLogReaderState.
+ */
+static void
+ApplyWalRecord_Post(XLogRecPtr read_ptr, XLogRecPtr end_ptr,
+					TimeLineID tli, bool switched_tli)
+{
 	/*
 	 * Update lastReplayedEndRecPtr after this record has been successfully
 	 * replayed.
 	 */
 	SpinLockAcquire(&XLogRecoveryCtl->info_lck);
-	XLogRecoveryCtl->lastReplayedReadRecPtr = xlogreader->ReadRecPtr;
-	XLogRecoveryCtl->lastReplayedEndRecPtr = xlogreader->EndRecPtr;
-	XLogRecoveryCtl->lastReplayedTLI = *replayTLI;
+	XLogRecoveryCtl->lastReplayedReadRecPtr = read_ptr;
+	XLogRecoveryCtl->lastReplayedEndRecPtr = end_ptr;
+	XLogRecoveryCtl->lastReplayedTLI = tli;
 	SpinLockRelease(&XLogRecoveryCtl->info_lck);
 
 	/* ------
@@ -2098,7 +2162,7 @@ ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *repl
 	 * ------
 	 */
 	if (AllowCascadeReplication())
-		WalSndWakeup(switchedTLI, true);
+		WalSndWakeup(switched_tli, true);
 
 	/*
 	 * If rm_redo called XLogRequestWalReceiverReply, then we wake up the
@@ -2115,17 +2179,45 @@ ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *repl
 	CheckRecoveryConsistency();
 
 	/* Is this a timeline switch? */
-	if (switchedTLI)
+	if (switched_tli)
 	{
 		/*
 		 * Before we continue on the new timeline, clean up any (possibly
 		 * bogus) future WAL segments on the old timeline.
 		 */
-		RemoveNonParentXlogFiles(xlogreader->EndRecPtr, *replayTLI);
+		RemoveNonParentXlogFiles(end_ptr, tli);
 
 		/* Reset the prefetcher. */
 		XLogPrefetchReconfigure();
 	}
+}
+
+/*
+ * Apply one WAL record serially in the leader: Pre → rm_redo → Post, in order.
+ * This is the recovery_parallel_workers == 0 path and preserves the historic
+ * behavior exactly.  The parallel path (RecoveryApplyRecord) reuses the same
+ * Pre/Redo/Post steps but defers Post for records dispatched to workers.
+ */
+static void
+ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *replayTLI)
+{
+	bool		switched_tli;
+	ErrorContextCallback errcallback;
+
+	/* Setup error traceback support for ereport() */
+	errcallback.callback = rm_redo_error_callback;
+	errcallback.arg = xlogreader;
+	errcallback.previous = error_context_stack;
+	error_context_stack = &errcallback;
+
+	ApplyWalRecord_Pre(xlogreader, record, replayTLI, &switched_tli);
+	ApplyWalRecord_Redo(xlogreader, record);
+
+	/* Pop the error context stack */
+	error_context_stack = errcallback.previous;
+
+	ApplyWalRecord_Post(xlogreader->ReadRecPtr, xlogreader->EndRecPtr,
+						*replayTLI, switched_tli);
 }
 
 /*
