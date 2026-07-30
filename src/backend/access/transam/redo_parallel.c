@@ -101,7 +101,6 @@ RedoParallelClassify(XLogReaderState *record)
 {
 	RmgrId		rmid = XLogRecGetRmid(record);
 	uint8		info = XLogRecGetInfo(record) & ~XLR_INFO_MASK;
-	int			block_id;
 
 	/* Global/state rmgrs must run serially in the leader. */
 	if (rmid == RM_XLOG_ID || rmid == RM_XACT_ID || rmid == RM_SMGR_ID ||
@@ -113,9 +112,7 @@ RedoParallelClassify(XLogReaderState *record)
 
 	/*
 	 * A record that requests backup-page consistency verification must run in
-	 * the leader so verifyBackupPageConsistency() can compare images.  (Such
-	 * records usually also carry a full-page image, which is REJECT below; this
-	 * guard keeps things correct if that ever changes.)
+	 * the leader so verifyBackupPageConsistency() can compare images.
 	 */
 	if (XLogRecGetInfo(record) & XLR_CHECK_CONSISTENCY)
 		return PAR_SERIAL;
@@ -123,21 +120,24 @@ RedoParallelClassify(XLogReaderState *record)
 	if (!XLogRecHasAnyBlockRefs(record))
 		return PAR_REJECT;
 
-	for (block_id = 0; block_id <= XLogRecMaxBlockId(record); block_id++)
-	{
-		if (XLogRecHasBlockImage(record, block_id))
-			return PAR_REJECT;	/* full-page image must precede updates */
-	}
-
 	if (XLogRecMaxBlockId(record) > 0)
-		return PAR_REJECT;		/* multi-block: serial in this phase */
+		return PAR_REJECT;		/* multi-block: may touch >1 relfilenode */
 
+	/*
+	 * Single-block HEAP record carrying a full-page image: the redo-heavy case
+	 * (an 8KB page restore) and parallel-safe -- drain-on-conflict preserves
+	 * FPI-before-incremental ordering on the same relation, while different
+	 * relations redo concurrently.  This is the only class worth dispatching:
+	 * tiny records (no FPI) cost more to dispatch than to redo inline.
+	 */
 	if (rmid == RM_HEAP_ID &&
 		(info == XLOG_HEAP_INSERT ||
 		 info == XLOG_HEAP_DELETE ||
-		 info == XLOG_HEAP_HOT_UPDATE))
+		 info == XLOG_HEAP_HOT_UPDATE) &&
+		XLogRecHasBlockImage(record, 0))
 		return PAR_BLOCK;
 
+	/* Everything else (tiny HEAP, other single-block rmgrs): inline in leader. */
 	return PAR_SERIAL;
 }
 
@@ -179,9 +179,12 @@ SerializeWalRecord(XLogReaderState *record, StringInfo buf)
 		appendBinaryStringInfo(buf, (char *) &present, sizeof(present));
 		if (present)
 		{
+			DecodedBkpBlock *bkpb = &record->record->blocks[block_id];
 			Size		data_len = 0;
 			char	   *data;
 			uint8		has_data;
+			uint8		has_image;
+			uint8		apply_image;
 
 			XLogRecGetBlockTag(record, block_id, &rlocator, &forknum, &blkno);
 			appendBinaryStringInfo(buf, (char *) &rlocator, sizeof(rlocator));
@@ -189,10 +192,23 @@ SerializeWalRecord(XLogReaderState *record, StringInfo buf)
 			appendBinaryStringInfo(buf, (char *) &blkno, sizeof(blkno));
 
 			/*
-			 * Per-block "data" payload (e.g. tuple bytes for HEAP records).
-			 * Block images are not needed: the allowlist excludes FPI
-			 * records.
+			 * Full-page image, if any.  This is the redo-heavy part (an 8KB
+			 * page restore) that actually justifies dispatching to a worker.
 			 */
+			has_image = bkpb->has_image ? 1 : 0;
+			appendBinaryStringInfo(buf, (char *) &has_image, sizeof(has_image));
+			if (has_image)
+			{
+				apply_image = bkpb->apply_image ? 1 : 0;
+				appendBinaryStringInfo(buf, (char *) &apply_image, sizeof(apply_image));
+				appendBinaryStringInfo(buf, (char *) &bkpb->hole_offset, sizeof(uint16));
+				appendBinaryStringInfo(buf, (char *) &bkpb->hole_length, sizeof(uint16));
+				appendBinaryStringInfo(buf, (char *) &bkpb->bimg_len, sizeof(uint16));
+				appendBinaryStringInfo(buf, (char *) &bkpb->bimg_info, sizeof(uint8));
+				appendBinaryStringInfo(buf, bkpb->bkp_image, bkpb->bimg_len);
+			}
+
+			/* Per-block "data" payload (e.g. tuple bytes for HEAP records). */
 			data = XLogRecGetBlockData(record, block_id, &data_len);
 			has_data = (data != NULL) ? 1 : 0;
 			appendBinaryStringInfo(buf, (char *) &has_data, sizeof(has_data));
@@ -283,10 +299,28 @@ ReconstructDecodedRecord(XLogReaderState *record, const char *msg, Size len)
 		if (present)
 		{
 			uint8		has_data;
+			uint8		has_image;
 
 			REDO_COPY(b->rlocator, RelFileLocator);
 			REDO_COPY(b->forknum, ForkNumber);
 			REDO_COPY(b->blkno, BlockNumber);
+			REDO_COPY(has_image, uint8);
+			b->has_image = has_image;
+			if (has_image)
+			{
+				uint8		apply_image;
+
+				REDO_COPY(apply_image, uint8);
+				b->apply_image = apply_image;
+				REDO_COPY(b->hole_offset, uint16);
+				REDO_COPY(b->hole_length, uint16);
+				REDO_COPY(b->bimg_len, uint16);
+				REDO_COPY(b->bimg_info, uint8);
+				Assert(end - p >= (ptrdiff_t) b->bimg_len);
+				b->bkp_image = palloc(b->bimg_len);
+				memcpy(b->bkp_image, p, b->bimg_len);
+				p += b->bimg_len;
+			}
 			REDO_COPY(has_data, uint8);
 			b->has_data = has_data;
 			if (has_data)
@@ -350,8 +384,18 @@ ReconstructDecodedRecord(XLogReaderState *record, const char *msg, Size len)
 					Assert(b->data_len == orig_data_len);
 					Assert(memcmp(b->data, orig_data, b->data_len) == 0);
 				}
-				Assert(!b->has_image);
-				Assert(!XLogRecHasBlockImage(record, block_id));
+				Assert(b->has_image == XLogRecHasBlockImage(record, block_id));
+				if (b->has_image)
+				{
+					DecodedBkpBlock *ob = &record->record->blocks[block_id];
+
+					Assert(b->apply_image == ob->apply_image);
+					Assert(b->hole_offset == ob->hole_offset);
+					Assert(b->hole_length == ob->hole_length);
+					Assert(b->bimg_len == ob->bimg_len);
+					Assert(b->bimg_info == ob->bimg_info);
+					Assert(memcmp(b->bkp_image, ob->bkp_image, b->bimg_len) == 0);
+				}
 			}
 		}
 	}
@@ -370,6 +414,8 @@ ReconstructFreeDecodedRecord(DecodedXLogRecord *d)
 	{
 		DecodedBkpBlock *b = &d->blocks[block_id];
 
+		if (b->in_use && b->has_image && b->bkp_image)
+			pfree(b->bkp_image);
 		if (b->in_use && b->has_data && b->data)
 			pfree(b->data);
 	}
@@ -518,6 +564,19 @@ void
 RedoParallelDrainAll(void)
 {
 	while (redo_parallel.qcount > 0)
+		redo_parallel_drain_one();
+}
+
+/*
+ * Drain only enough to clear any in-flight record on the given relfilenode.
+ * Used before the leader applies an inline (PAR_SERIAL) record, so it sees the
+ * same-relation redo that is still in flight without needlessly serializing
+ * unrelated relations (a full drain-all would).
+ */
+void
+RedoParallelDrainForConflict(const RelFileLocator *rlocator)
+{
+	while (redo_parallel_has_conflict(rlocator))
 		redo_parallel_drain_one();
 }
 

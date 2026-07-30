@@ -1676,18 +1676,25 @@ ShutdownWalRecovery(void)
  * steady-state standby) this is exactly the serial ApplyWalRecord(): Pre →
  * rm_redo → Post, all inline, in WAL order.
  *
- * When parallel redo is active, PAR_BLOCK records (single-block HEAP
- * INSERT/DELETE/HOT_UPDATE) run rm_redo() in a worker while their Post-apply is
- * deferred until they reach the head of a completed contiguous prefix.
- * Everything else is a barrier: the leader drains all in-flight work first, then
- * applies the record inline.  Pre-apply always runs in the leader, in WAL order.
- * The serial-prefix invariant -- lastReplayedEndRecPtr is published only over a
- * contiguous replayed prefix -- is upheld by the drain in redo_parallel.c.
+ * When parallel redo is active:
+ *  - PAR_BLOCK (single-block HEAP record with a full-page image): rm_redo() runs
+ *    in a worker; Post-apply is deferred until the record reaches the head of a
+ *    completed contiguous prefix.  Only these redo-heavy records are worth the
+ *    dispatch overhead.
+ *  - PAR_SERIAL (single-block, no FPI): the leader drains only same-relation
+ *    in-flight work (drain-on-conflict), then applies inline.
+ *  - PAR_REJECT (global/state rmgr, multi-block): a full barrier -- drain all
+ *    in-flight work, then apply inline.
+ * Pre-apply always runs in the leader, in WAL order.  The serial-prefix
+ * invariant -- lastReplayedEndRecPtr is published only over a contiguous
+ * replayed prefix -- is upheld by the drain in redo_parallel.c.
  */
 static inline void
 RecoveryApplyRecord(XLogReaderState *xlogreader, XLogRecord *record,
 					TimeLineID *replayTLI)
 {
+	ParallelRedoClass cls;
+
 	if (recovery_parallel_workers <= 0 || !RedoParallelActive() ||
 		standbyState < STANDBY_SNAPSHOT_READY)
 	{
@@ -1695,7 +1702,9 @@ RecoveryApplyRecord(XLogReaderState *xlogreader, XLogRecord *record,
 		return;
 	}
 
-	if (RedoParallelClassify(xlogreader) == PAR_BLOCK)
+	cls = RedoParallelClassify(xlogreader);
+
+	if (cls == PAR_BLOCK)
 	{
 		/*
 		 * Dispatch rm_redo to a worker; Post-apply is deferred and runs in WAL
@@ -1718,14 +1727,21 @@ RecoveryApplyRecord(XLogReaderState *xlogreader, XLogRecord *record,
 	else
 	{
 		/*
-		 * Barrier record (global/state rmgr, multi-block, FPI, ...): drain all
-		 * in-flight work first so this record sees every earlier change, then
-		 * apply it inline, in order.
+		 * Apply inline.  PAR_REJECT (global rmgr, multi-block) is a full
+		 * barrier; PAR_SERIAL only needs same-relation in-flight work drained.
 		 */
 		bool		switched_tli;
 		ErrorContextCallback errcallback;
 
-		RedoParallelDrainAll();
+		if (cls == PAR_REJECT)
+			RedoParallelDrainAll();
+		else
+		{
+			RelFileLocator rlocator;
+
+			XLogRecGetBlockTag(xlogreader, 0, &rlocator, NULL, NULL);
+			RedoParallelDrainForConflict(&rlocator);
+		}
 
 		errcallback.callback = rm_redo_error_callback;
 		errcallback.arg = xlogreader;

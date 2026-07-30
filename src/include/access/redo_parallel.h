@@ -74,6 +74,13 @@ extern void RedoParallelDispatchAsync(XLogReaderState *record,
 /* Run Post-apply for every in-flight record now (wait for each).  A barrier. */
 extern void RedoParallelDrainAll(void);
 
+/*
+ * Drain only until no in-flight record shares the given relfilenode, so the
+ * leader can safely apply an inline record on that relation.  Lighter than a
+ * full DrainAll(): unrelated relations stay in flight.
+ */
+extern void RedoParallelDrainForConflict(const RelFileLocator *rlocator);
+
 /* Run Post-apply for any in-flight records already finished (non-blocking). */
 extern void RedoParallelDrainPrefix(void);
 
