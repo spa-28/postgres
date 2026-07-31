@@ -29,7 +29,6 @@
 /* syncRepState */
 #define SYNC_REP_NOT_WAITING		0
 #define SYNC_REP_WAITING			1
-#define SYNC_REP_WAIT_COMPLETE		2
 
 /* syncrep_method of SyncRepConfigData */
 #define SYNC_REP_PRIORITY		0
@@ -106,5 +105,21 @@ extern int	syncrep_yylex(union YYSTYPE *yylval_param, char **syncrep_parse_error
 extern void syncrep_yyerror(SyncRepConfigData **syncrep_parse_result_p, char **syncrep_parse_error_msg_p, yyscan_t yyscanner, const char *str);
 extern void syncrep_scanner_init(const char *str, yyscan_t *yyscannerp);
 extern void syncrep_scanner_finish(yyscan_t yyscanner);
+
+/*
+ * syncrep_wakeup_method selects how a walsender wakes synchronous-replication
+ * waiters when the synced position advances.  Only BROADCAST is implemented;
+ * the others are placeholders for the targeted-wakeup redesign (see
+ * src/backend/replication/syncrep_wakeup_redesign.md).
+ */
+#define SYNCREP_WAKEUP_BROADCAST	0
+#define SYNCREP_WAKEUP_SHARDED		1
+#define SYNCREP_WAKEUP_BITMAP		2
+#define SYNCREP_WAKEUP_BUCKETS		3
+
+/* Number of per-mode shards for syncrep_wakeup_method=sharded (power of two). */
+#define SYNCREP_WAKEUP_SHARDS	32
+
+extern PGDLLIMPORT int syncrep_wakeup_method;
 
 #endif							/* _SYNCREP_H */

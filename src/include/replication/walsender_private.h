@@ -16,6 +16,7 @@
 #include "lib/ilist.h"
 #include "nodes/nodes.h"
 #include "nodes/replnodes.h"
+#include "port/atomics.h"
 #include "replication/syncrep.h"
 #include "storage/condition_variable.h"
 #include "storage/shmem.h"
@@ -81,19 +82,48 @@ typedef struct WalSnd
 extern PGDLLIMPORT WalSnd *MyWalSnd;
 
 /* There is one WalSndCtl struct for the whole database cluster */
+typedef struct SyncRepShard
+{
+	/*
+	 * One shard of a sharded sync-rep wait queue (syncrep_wakeup_method=
+	 * sharded, see syncrep_wakeup_redesign.md, Design A).  Waiters are kept in
+	 * "queue" ordered by waitLSN ascending under "lock"; minLSN lets a walsender
+	 * skip the whole shard in O(1) when even its lowest waiter is not covered.
+	 */
+	slock_t		lock;
+	dlist_head	queue;			/* PGPROC.syncRepLinks, ordered by waitLSN */
+	pg_atomic_uint64 minLSN;	/* min waitLSN present; UINT64_MAX if empty */
+} SyncRepShard;
+
 typedef struct
 {
 	/*
-	 * Synchronous replication queue with one queue per request type.
-	 * Protected by SyncRepLock.
+	 * Condition variables that synchronous-replication waiters sleep on, one
+	 * per wait mode.  A waiting backend drives its own WaitLatch() loop on its
+	 * latch (see SyncRepWaitForLSN()); a walsender advances lsn[mode] (below)
+	 * and broadcasts, which sets each waiter's latch.  Each woken waiter
+	 * rechecks its LSN against lsn[mode] and completes itself, so no shared
+	 * mutable queue -- and therefore no SyncRepLock acquire -- is needed on
+	 * the hot per-commit wait path.  This replaces the former ordered wait
+	 * queue, and removes the per-commit contention on SyncRepLock that arose
+	 * when every committer exclusively locked the queue to insert itself.
 	 */
-	dlist_head	SyncRepQueue[NUM_SYNC_REP_WAIT_MODE];
+	ConditionVariable syncRepCV[NUM_SYNC_REP_WAIT_MODE];
 
 	/*
-	 * Current location of the head of the queue. All waiters should have a
-	 * waitLSN that follows this value. Protected by SyncRepLock.
+	 * Highest synced position per wait mode.  Advanced monotonically by
+	 * walsenders via pg_atomic_monotonic_advance_u64() and read locklessly by
+	 * waiting backends to decide whether their waitLSN has been reached.
 	 */
-	XLogRecPtr	lsn[NUM_SYNC_REP_WAIT_MODE];
+	pg_atomic_uint64 lsn[NUM_SYNC_REP_WAIT_MODE];
+
+	/*
+	 * Sharded wait queues for syncrep_wakeup_method=sharded (Design A): one
+	 * shard array per wait mode, sharded by backend slot.  A walsender pops the
+	 * covered prefix of each shard and SetLatch()es only those waiters, instead
+	 * of broadcasting.  Unused by the broadcast method.
+	 */
+	SyncRepShard syncRepShard[NUM_SYNC_REP_WAIT_MODE][SYNCREP_WAKEUP_SHARDS];
 
 	/*
 	 * Status of data related to the synchronous standbys.  Waiting backends

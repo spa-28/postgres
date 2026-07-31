@@ -506,6 +506,8 @@ InitProcess(void)
 	/* Initialize fields for sync rep */
 	MyProc->waitLSN = 0;
 	MyProc->syncRepState = SYNC_REP_NOT_WAITING;
+	MyProc->syncRepGen = 0;
+	MyProc->syncRepWaitMode = SYNC_REP_NO_WAIT;
 	dlist_node_init(&MyProc->syncRepLinks);
 
 	/* Initialize fields for group XID clearing. */

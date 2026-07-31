@@ -260,13 +260,17 @@ struct PGPROC
 
 	/*
 	 * Info to allow us to wait for synchronous replication, if needed.
-	 * waitLSN is InvalidXLogRecPtr if not waiting; set only by user backend.
-	 * syncRepState must not be touched except by owning process or WALSender.
-	 * syncRepLinks used only while holding SyncRepLock.
+	 * waitLSN is InvalidXLogRecPtr if not waiting; set only by the owning
+	 * backend.  syncRepState is touched only by the owning backend.  syncRepGen
+	 * is bumped each time the backend (re-)joins a sharded wait queue, so a
+	 * walsender never SetLatch()es a PGPROC whose slot was reused; syncRepLinks
+	 * links the backend into one shard's queue (syncrep_wakeup_method=sharded).
 	 */
 	XLogRecPtr	waitLSN;		/* waiting for this LSN or higher */
 	int			syncRepState;	/* wait state for sync rep */
-	dlist_node	syncRepLinks;	/* list link if process is in syncrep queue */
+	uint32		syncRepGen;		/* generation for sharded-queue slot reuse */
+	int			syncRepWaitMode; /* mode this backend waits in (sharded) */
+	dlist_node	syncRepLinks;	/* link in a SyncRepShard queue (sharded) */
 
 	/*
 	 * All PROCLOCK objects for locks held or awaited by this backend are

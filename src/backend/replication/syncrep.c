@@ -76,11 +76,13 @@
 
 #include "access/xact.h"
 #include "common/int.h"
+#include "lib/ilist.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "replication/syncrep.h"
 #include "replication/walsender.h"
 #include "replication/walsender_private.h"
+#include "storage/condition_variable.h"
 #include "storage/proc.h"
 #include "tcop/tcopprot.h"
 #include "utils/guc_hooks.h"
@@ -97,9 +99,8 @@ static bool announce_next_takeover = true;
 SyncRepConfigData *SyncRepConfig = NULL;
 static int	SyncRepWaitMode = SYNC_REP_NO_WAIT;
 
-static void SyncRepQueueInsert(int mode);
-static void SyncRepCancelWait(void);
-static int	SyncRepWakeQueue(bool all, int mode);
+/* Selects the wakeup mechanism; see syncrep_wakeup_redesign.md. */
+int			syncrep_wakeup_method = SYNCREP_WAKEUP_BROADCAST;
 
 static bool SyncRepGetSyncRecPtr(XLogRecPtr *writePtr,
 								 XLogRecPtr *flushPtr,
@@ -120,9 +121,155 @@ static int	SyncRepGetStandbyPriority(void);
 static int	standby_priority_comparator(const void *a, const void *b);
 static int	cmp_lsn(const void *a, const void *b);
 
-#ifdef USE_ASSERT_CHECKING
-static bool SyncRepQueueIsOrderedByLSN(int mode);
-#endif
+static void SyncRepWakeupPublish(int mode, XLogRecPtr lsn);
+static void SyncRepWakeupRelease(int mode, XLogRecPtr synced_lsn);
+static void SyncRepWakeupCancel(void);
+
+/*
+ * Sharded wakeup helpers (Design A).  A waiter is inserted into the shard
+ * selected by its backend slot (MyProcNumber % SYNCREP_WAKEUP_SHARDS), kept
+ * ordered by waitLSN ascending; a walsender pops the covered prefix of every
+ * shard and SetLatch()es only those waiters.  minLSN per shard lets the
+ * walsender skip a shard in O(1) when even its lowest waiter is not covered.
+ */
+static inline SyncRepShard *
+SyncRepShardFor(int mode, int pgprocno)
+{
+	return &WalSndCtl->syncRepShard[mode][pgprocno % SYNCREP_WAKEUP_SHARDS];
+}
+
+/* Insert MyProc into the shard's queue (ordered by waitLSN) if not in it. */
+static void
+SyncRepShardPublish(int mode, XLogRecPtr lsn)
+{
+	SyncRepShard *shard = SyncRepShardFor(mode, MyProcNumber);
+	dlist_iter iter;
+
+	MyProc->waitLSN = lsn;
+	MyProc->syncRepWaitMode = mode;
+
+	SpinLockAcquire(&shard->lock);
+	if (dlist_node_is_detached(&MyProc->syncRepLinks))
+	{
+		MyProc->syncRepGen++;
+		dlist_reverse_foreach(iter, &shard->queue)
+		{
+			PGPROC	   *proc = dlist_container(PGPROC, syncRepLinks, iter.cur);
+
+			if (proc->waitLSN < lsn)
+			{
+				dlist_insert_after(&proc->syncRepLinks, &MyProc->syncRepLinks);
+				goto inserted;
+			}
+		}
+		dlist_push_head(&shard->queue, &MyProc->syncRepLinks);
+inserted:
+		if (lsn < pg_atomic_read_u64(&shard->minLSN))
+			pg_atomic_write_u64(&shard->minLSN, lsn);
+	}
+	SpinLockRelease(&shard->lock);
+}
+
+/* Pop every waiter with waitLSN <= synced_lsn from every shard; wake them. */
+static void
+SyncRepShardRelease(int mode, XLogRecPtr synced_lsn)
+{
+	int			j;
+
+	for (j = 0; j < SYNCREP_WAKEUP_SHARDS; j++)
+	{
+		SyncRepShard *shard = &WalSndCtl->syncRepShard[mode][j];
+
+		if (pg_atomic_read_u64(&shard->minLSN) > synced_lsn)
+			continue;			/* whole shard above the bar */
+
+		SpinLockAcquire(&shard->lock);
+		while (!dlist_is_empty(&shard->queue))
+		{
+			PGPROC	   *proc = dlist_head_element(PGPROC, syncRepLinks,
+												   &shard->queue);
+
+			if (proc->waitLSN > synced_lsn)
+				break;			/* head not covered; the rest are higher */
+
+			dlist_delete_thoroughly(&proc->syncRepLinks);
+			dlist_node_init(&proc->syncRepLinks);
+			SetLatch(&proc->procLatch);
+		}
+		if (dlist_is_empty(&shard->queue))
+			pg_atomic_write_u64(&shard->minLSN, PG_UINT64_MAX);
+		else
+		{
+			PGPROC	   *head = dlist_head_element(PGPROC, syncRepLinks,
+												   &shard->queue);
+
+			pg_atomic_write_u64(&shard->minLSN, head->waitLSN);
+		}
+		SpinLockRelease(&shard->lock);
+	}
+}
+
+/* Remove MyProc from its shard (if queued). */
+static void
+SyncRepShardCancel(void)
+{
+	int			mode = MyProc->syncRepWaitMode;
+	SyncRepShard *shard;
+
+	if (mode < 0 || mode >= NUM_SYNC_REP_WAIT_MODE)
+		return;					/* never published */
+
+	shard = SyncRepShardFor(mode, MyProcNumber);
+	SpinLockAcquire(&shard->lock);
+	if (!dlist_node_is_detached(&MyProc->syncRepLinks))
+	{
+		dlist_delete_thoroughly(&MyProc->syncRepLinks);
+		dlist_node_init(&MyProc->syncRepLinks);
+		if (dlist_is_empty(&shard->queue))
+			pg_atomic_write_u64(&shard->minLSN, PG_UINT64_MAX);
+		else
+		{
+			PGPROC	   *head = dlist_head_element(PGPROC, syncRepLinks,
+												   &shard->queue);
+			pg_atomic_write_u64(&shard->minLSN, head->waitLSN);
+		}
+	}
+	SpinLockRelease(&shard->lock);
+	MyProc->syncRepWaitMode = SYNC_REP_NO_WAIT;
+}
+
+/*
+ * Wakeup-mechanism dispatchers.  Publish registers before the predicate
+ * recheck, Release wakes covered waiters after lsn[mode] advances, Cancel
+ * unregisters on the way out.  "broadcast" is the baseline; "sharded" is the
+ * targeted wakeup (Design A).  See syncrep_wakeup_redesign.md.
+ */
+static void
+SyncRepWakeupPublish(int mode, XLogRecPtr lsn)
+{
+	if (syncrep_wakeup_method == SYNCREP_WAKEUP_SHARDED)
+		SyncRepShardPublish(mode, lsn);
+	else
+		ConditionVariablePrepareToSleep(&WalSndCtl->syncRepCV[mode]);
+}
+
+static void
+SyncRepWakeupRelease(int mode, XLogRecPtr synced_lsn)
+{
+	if (syncrep_wakeup_method == SYNCREP_WAKEUP_SHARDED)
+		SyncRepShardRelease(mode, synced_lsn);
+	else
+		ConditionVariableBroadcast(&WalSndCtl->syncRepCV[mode]);
+}
+
+static void
+SyncRepWakeupCancel(void)
+{
+	if (syncrep_wakeup_method == SYNCREP_WAKEUP_SHARDED)
+		SyncRepShardCancel();
+	else
+		ConditionVariableCancelSleep();
+}
 
 /*
  * ===========================================================
@@ -133,11 +280,16 @@ static bool SyncRepQueueIsOrderedByLSN(int mode);
 /*
  * Wait for synchronous replication, if requested by user.
  *
- * Initially backends start in state SYNC_REP_NOT_WAITING and then
- * change that state to SYNC_REP_WAITING before adding ourselves
- * to the wait queue. During SyncRepWakeQueue() a WALSender changes
- * the state to SYNC_REP_WAIT_COMPLETE once replication is confirmed.
- * This backend then resets its state to SYNC_REP_NOT_WAITING.
+ * A backend that must wait sets its state to SYNC_REP_WAITING and sleeps until
+ * the synced position (WalSndCtl->lsn[mode]) reaches its LSN.  A walsender
+ * advances that position atomically and broadcasts the per-mode condition
+ * variable; the broadcast sets this backend's latch, and on each wakeup the
+ * backend rechecks whether its LSN has been reached.  There is no shared wait
+ * queue and no SyncRepLock acquire on this path.
+ *
+ * Because this runs with interrupts held during commit, the wait loop drives
+ * an explicit WaitLatch() (not ConditionVariableSleep()); see the detailed
+ * comment above the loop.
  *
  * 'lsn' represents the LSN to wait for.  'commit' indicates whether this LSN
  * represents a commit record.  If it doesn't, then we wait only for the WAL
@@ -158,22 +310,12 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 
 	/*
 	 * Fast exit if user has not requested sync replication, or there are no
-	 * sync replication standby names defined.
+	 * sync replication standby names defined.  Since this routine is called on
+	 * every commit, it is important to exit quickly.
 	 *
-	 * Since this routine gets called every commit time, it's important to
-	 * exit quickly if sync replication is not requested.
-	 *
-	 * We check WalSndCtl->sync_standbys_status flag without the lock and exit
-	 * immediately if SYNC_STANDBY_INIT is set (the checkpointer has
-	 * initialized this data) but SYNC_STANDBY_DEFINED is missing (no sync
-	 * replication requested).
-	 *
-	 * If SYNC_STANDBY_DEFINED is set, we need to check the status again later
-	 * while holding the lock, to check the flag and operate the sync rep
-	 * queue atomically.  This is necessary to avoid the race condition
-	 * described in SyncRepUpdateSyncStandbysDefined().  On the other hand, if
-	 * SYNC_STANDBY_DEFINED is not set, the lock is not necessary because we
-	 * don't touch the queue.
+	 * WalSndCtl->sync_standbys_status is a single byte read without a lock:
+	 * if SYNC_STANDBY_INIT is set but SYNC_STANDBY_DEFINED is not, no sync
+	 * replication is configured and there is nothing to wait for.
 	 */
 	if (!SyncRepRequested() ||
 		((((volatile WalSndCtlData *) WalSndCtl)->sync_standbys_status) &
@@ -186,103 +328,102 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 	else
 		mode = Min(SyncRepWaitMode, SYNC_REP_WAIT_FLUSH);
 
-	Assert(dlist_node_is_detached(&MyProc->syncRepLinks));
+	Assert(MyProc->syncRepState == SYNC_REP_NOT_WAITING);
 	Assert(WalSndCtl != NULL);
 
-	LWLockAcquire(SyncRepLock, LW_EXCLUSIVE);
-	Assert(MyProc->syncRepState == SYNC_REP_NOT_WAITING);
-
 	/*
-	 * We don't wait for sync rep if SYNC_STANDBY_DEFINED is not set.  See
-	 * SyncRepUpdateSyncStandbysDefined().
-	 *
-	 * Also check that the standby hasn't already replied. Unlikely race
-	 * condition but we'll be fetching that cache line anyway so it's likely
-	 * to be a low cost check.
-	 *
-	 * If the sync standby data has not been initialized yet
-	 * (SYNC_STANDBY_INIT is not set), fall back to a check based on the LSN,
-	 * then do a direct GUC check.
+	 * Fast path: if our LSN is already covered by the synced position, or sync
+	 * replication has been turned off, there is nothing to wait for.  lsn[mode]
+	 * is read atomically (no SyncRepLock): it is advanced monotonically by
+	 * walsenders, and sync_standbys_status is a single byte.  There is no
+	 * shared queue to operate on, so the former lock-protected recheck that
+	 * guarded the queue is no longer needed.
 	 */
 	if (WalSndCtl->sync_standbys_status & SYNC_STANDBY_INIT)
 	{
 		if ((WalSndCtl->sync_standbys_status & SYNC_STANDBY_DEFINED) == 0 ||
-			lsn <= WalSndCtl->lsn[mode])
-		{
-			LWLockRelease(SyncRepLock);
+			lsn <= pg_atomic_read_u64(&WalSndCtl->lsn[mode]))
 			return;
-		}
 	}
-	else if (lsn <= WalSndCtl->lsn[mode])
+	else if (lsn <= pg_atomic_read_u64(&WalSndCtl->lsn[mode]))
 	{
-		/*
-		 * The LSN is older than what we need to wait for.  The sync standby
-		 * data has not been initialized yet, but we are OK to not wait
-		 * because we know that there is no point in doing so based on the
-		 * LSN.
-		 */
-		LWLockRelease(SyncRepLock);
+		/* Sync standby data not initialized yet, but LSN already covered. */
 		return;
 	}
 	else if (!SyncStandbysDefined())
 	{
 		/*
-		 * If we are here, the sync standby data has not been initialized yet,
-		 * and the LSN is newer than what need to wait for, so we have fallen
-		 * back to the best thing we could do in this case: a check on
-		 * SyncStandbysDefined() to see if the GUC is set or not.
-		 *
-		 * When the GUC has a value, we wait until the checkpointer updates
-		 * the status data because we cannot be sure yet if we should wait or
-		 * not. Here, the GUC has *no* value, we are sure that there is no
-		 * point to wait; this matters for example when initializing a
-		 * cluster, where we should never wait, and no sync standbys is the
-		 * default behavior.
+		 * Not initialized, LSN not covered, and the GUC is empty: there is no
+		 * point waiting (e.g. cluster initialization, where the default is no
+		 * sync standbys).  If the GUC is set, we wait until the checkpointer
+		 * initializes the status data.
 		 */
-		LWLockRelease(SyncRepLock);
 		return;
 	}
 
 	/*
-	 * Set our waitLSN so WALSender will know when to wake us, and add
-	 * ourselves to the queue.
+	 * Mark ourselves as waiting.  Unlike the former queue-based design we do
+	 * NOT take SyncRepLock here, and the walsender no longer reads these
+	 * fields: it advances WalSndCtl->lsn[mode] atomically and broadcasts the
+	 * per-mode condition variable, and each waiter rechecks its own LSN.
+	 * waitLSN/syncRepState are therefore owned solely by this backend (the
+	 * latter is consulted by SyncRepCleanupAtProcExit()); waitLSN is kept only
+	 * as a diagnostic.  No barrier is required to publish them.
 	 */
 	MyProc->waitLSN = lsn;
 	MyProc->syncRepState = SYNC_REP_WAITING;
-	SyncRepQueueInsert(mode);
-	Assert(SyncRepQueueIsOrderedByLSN(mode));
-	LWLockRelease(SyncRepLock);
 
 	/* Alter ps display to show waiting for sync rep. */
 	if (update_process_title)
 	{
 		char		buffer[32];
 
-		sprintf(buffer, "waiting for %X/%X", LSN_FORMAT_ARGS(lsn));
+		snprintf(buffer, sizeof(buffer), "waiting for %X/%X",
+				 LSN_FORMAT_ARGS(lsn));
 		set_ps_display_suffix(buffer);
 	}
 
 	/*
-	 * Wait for specified LSN to be confirmed.
+	 * Wait for the synced position to reach our LSN.
 	 *
-	 * Each proc has its own wait latch, so we perform a normal latch
-	 * check/wait loop here.
+	 * We cannot use ConditionVariableSleep() here.  This routine runs with
+	 * interrupts held (InterruptHoldoffCount > 0), and ConditionVariableSleep()
+	 * calls CHECK_FOR_INTERRUPTS() internally, which is a no-op while
+	 * interrupts are held.  A cancel/terminate signal would set our latch, but
+	 * ConditionVariableSleep()'s internal loop would just reset it and sleep
+	 * again, so pg_cancel_backend()/pg_terminate_backend() could leave us
+	 * waiting indefinitely.  We therefore drive an explicit WaitLatch() loop:
+	 * the CV is used only to deliver wakeups (a walsender broadcast sets our
+	 * latch), and each wakeup returns here so the predicate and the
+	 * cancel/terminate flags are re-evaluated.
+	 *
+	 * Lost-wakeup avoidance: we (re-)register on the CV before re-checking the
+	 * predicate, because ConditionVariableBroadcast() removes us from the wait
+	 * list.  Registering first and then reading lsn[mode] means a broadcast
+	 * that races with us is observed either as a covered LSN or as a latch
+	 * wakeup.  The latch is reset before the predicate check, in the usual way.
 	 */
 	for (;;)
 	{
 		int			rc;
 
-		/* Must reset the latch before testing state. */
+		/* (Re-)register on the wait list before re-checking the predicate. */
+		SyncRepWakeupPublish(mode, lsn);
+
+		/* Reset latch before testing state. */
 		ResetLatch(MyLatch);
 
+		/* Has the synced position reached (or passed) our LSN? */
+		if (lsn <= pg_atomic_read_u64(&WalSndCtl->lsn[mode]))
+			break;
+
 		/*
-		 * Acquiring the lock is not needed, the latch ensures proper
-		 * barriers. If it looks like we're done, we must really be done,
-		 * because once walsender changes the state to SYNC_REP_WAIT_COMPLETE,
-		 * it will never update it again, so we can't be seeing a stale value
-		 * in that case.
+		 * If synchronous replication was disabled while we waited, the
+		 * checkpointer cleared SYNC_STANDBY_DEFINED and broadcast us; there is
+		 * nothing left to wait for.
 		 */
-		if (MyProc->syncRepState == SYNC_REP_WAIT_COMPLETE)
+		if ((WalSndCtl->sync_standbys_status & SYNC_STANDBY_INIT) &&
+			(WalSndCtl->sync_standbys_status & SYNC_STANDBY_DEFINED) == 0)
 			break;
 
 		/*
@@ -304,7 +445,6 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 					 errmsg("canceling the wait for synchronous replication and terminating connection due to administrator command"),
 					 errdetail("The transaction has already committed locally, but might not have been replicated to the standby.")));
 			whereToSendOutput = DestNone;
-			SyncRepCancelWait();
 			break;
 		}
 
@@ -320,42 +460,34 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 			ereport(WARNING,
 					(errmsg("canceling wait for synchronous replication due to user request"),
 					 errdetail("The transaction has already committed locally, but might not have been replicated to the standby.")));
-			SyncRepCancelWait();
 			break;
 		}
 
 		/*
-		 * Wait on latch.  Any condition that should wake us up will set the
-		 * latch, so no need for timeout.
+		 * Sleep on our own latch.  Use WL_POSTMASTER_DEATH rather than
+		 * WL_EXIT_ON_PM_DEATH so that, if the postmaster dies, we set
+		 * ProcDiePending and let the normal commit-cleanup path run, matching
+		 * the pre-existing behavior, instead of exiting from inside the wait.
 		 */
 		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_POSTMASTER_DEATH, -1,
 					   WAIT_EVENT_SYNC_REP);
-
-		/*
-		 * If the postmaster dies, we'll probably never get an acknowledgment,
-		 * because all the wal sender processes will exit. So just bail out.
-		 */
 		if (rc & WL_POSTMASTER_DEATH)
 		{
 			ProcDiePending = true;
 			whereToSendOutput = DestNone;
-			SyncRepCancelWait();
 			break;
 		}
 	}
 
+	SyncRepWakeupCancel();
+
 	/*
-	 * WalSender has checked our LSN and has removed us from queue. Clean up
-	 * state and leave.  It's OK to reset these shared memory fields without
-	 * holding SyncRepLock, because any walsenders will ignore us anyway when
-	 * we're not on the queue.  We need a read barrier to make sure we see the
-	 * changes to the queue link (this might be unnecessary without
-	 * assertions, but better safe than sorry).
+	 * Clean up state.  No SyncRepLock is needed: we are not on any shared
+	 * queue, and these fields are owned solely by this backend, so no barrier
+	 * is required.
 	 */
-	pg_read_barrier();
-	Assert(dlist_node_is_detached(&MyProc->syncRepLinks));
 	MyProc->syncRepState = SYNC_REP_NOT_WAITING;
-	MyProc->waitLSN = 0;
+	MyProc->waitLSN = InvalidXLogRecPtr;
 
 	/* reset ps display to remove the suffix */
 	if (update_process_title)
@@ -363,71 +495,26 @@ SyncRepWaitForLSN(XLogRecPtr lsn, bool commit)
 }
 
 /*
- * Insert MyProc into the specified SyncRepQueue, maintaining sorted invariant.
- *
- * Usually we will go at tail of queue, though it's possible that we arrive
- * here out of order, so start at tail and work back to insertion point.
+ * There is no shared wait queue (waiters sleep on per-mode condition
+ * variables and recheck WalSndCtl->lsn[mode] themselves), so cancelling a
+ * wait needs no lock: the caller breaks out of its wait loop and calls
+ * ConditionVariableCancelSleep() to leave the CV's wait list, then resets its
+ * own state.  This helper just resets the local state.
  */
-static void
-SyncRepQueueInsert(int mode)
-{
-	dlist_head *queue;
-	dlist_iter	iter;
-
-	Assert(mode >= 0 && mode < NUM_SYNC_REP_WAIT_MODE);
-	queue = &WalSndCtl->SyncRepQueue[mode];
-
-	dlist_reverse_foreach(iter, queue)
-	{
-		PGPROC	   *proc = dlist_container(PGPROC, syncRepLinks, iter.cur);
-
-		/*
-		 * Stop at the queue element that we should insert after to ensure the
-		 * queue is ordered by LSN.
-		 */
-		if (proc->waitLSN < MyProc->waitLSN)
-		{
-			dlist_insert_after(&proc->syncRepLinks, &MyProc->syncRepLinks);
-			return;
-		}
-	}
-
-	/*
-	 * If we get here, the list was either empty, or this process needs to be
-	 * at the head.
-	 */
-	dlist_push_head(queue, &MyProc->syncRepLinks);
-}
-
-/*
- * Acquire SyncRepLock and cancel any wait currently in progress.
- */
-static void
-SyncRepCancelWait(void)
-{
-	LWLockAcquire(SyncRepLock, LW_EXCLUSIVE);
-	if (!dlist_node_is_detached(&MyProc->syncRepLinks))
-		dlist_delete_thoroughly(&MyProc->syncRepLinks);
-	MyProc->syncRepState = SYNC_REP_NOT_WAITING;
-	LWLockRelease(SyncRepLock);
-}
 
 void
 SyncRepCleanupAtProcExit(void)
 {
 	/*
-	 * First check if we are removed from the queue without the lock to not
-	 * slow down backend exit.
+	 * A backend should not exit while still waiting for sync rep, but be
+	 * defensive: if it somehow does, make sure we are no longer registered on
+	 * any condition variable and clear our state so walsenders ignore us.
 	 */
-	if (!dlist_node_is_detached(&MyProc->syncRepLinks))
+	if (MyProc->syncRepState != SYNC_REP_NOT_WAITING)
 	{
-		LWLockAcquire(SyncRepLock, LW_EXCLUSIVE);
-
-		/* maybe we have just been removed, so recheck */
-		if (!dlist_node_is_detached(&MyProc->syncRepLinks))
-			dlist_delete_thoroughly(&MyProc->syncRepLinks);
-
-		LWLockRelease(SyncRepLock);
+		SyncRepWakeupCancel();
+		MyProc->syncRepState = SYNC_REP_NOT_WAITING;
+		MyProc->waitLSN = InvalidXLogRecPtr;
 	}
 }
 
@@ -473,15 +560,11 @@ SyncRepInitConfig(void)
 void
 SyncRepReleaseWaiters(void)
 {
-	volatile WalSndCtlData *walsndctl = WalSndCtl;
 	XLogRecPtr	writePtr;
 	XLogRecPtr	flushPtr;
 	XLogRecPtr	applyPtr;
 	bool		got_recptr;
 	bool		am_sync;
-	int			numwrite = 0;
-	int			numflush = 0;
-	int			numapply = 0;
 
 	/*
 	 * If this WALSender is serving a standby that is not on the list of
@@ -500,24 +583,20 @@ SyncRepReleaseWaiters(void)
 	}
 
 	/*
-	 * We're a potential sync standby. Release waiters if there are enough
-	 * sync standbys and we are considered as sync.
-	 */
-	LWLockAcquire(SyncRepLock, LW_EXCLUSIVE);
-
-	/*
-	 * Check whether we are a sync standby or not, and calculate the synced
-	 * positions among all sync standbys.  (Note: although this step does not
-	 * of itself require holding SyncRepLock, it seems like a good idea to do
-	 * it after acquiring the lock.  This ensures that the WAL pointers we use
-	 * to release waiters are newer than any previous execution of this
-	 * routine used.)
+	 * Compute the synced positions and whether we are part of the sync set.
+	 * SyncRepGetSyncRecPtr() reads each walsender under its own spinlock and
+	 * touches no shared sync-rep state, so it needs no SyncRepLock.  In fact
+	 * the whole routine now runs without SyncRepLock: the synced position is
+	 * advanced atomically and the wakeups are delivered by condition-variable
+	 * broadcast, neither of which needs the lock.  This removes the lock from
+	 * the per-reply walsender path as well.
 	 */
 	got_recptr = SyncRepGetSyncRecPtr(&writePtr, &flushPtr, &applyPtr, &am_sync);
 
 	/*
 	 * If we are managing a sync standby, though we weren't prior to this,
-	 * then announce we are now a sync standby.
+	 * then announce we are now a sync standby.  announce_next_takeover is
+	 * private to this walsender, so it needs no lock.
 	 */
 	if (announce_next_takeover && am_sync)
 	{
@@ -535,41 +614,55 @@ SyncRepReleaseWaiters(void)
 
 	/*
 	 * If the number of sync standbys is less than requested or we aren't
-	 * managing a sync standby then just leave.
+	 * managing a sync standby then there is nothing to release.
 	 */
 	if (!got_recptr || !am_sync)
 	{
-		LWLockRelease(SyncRepLock);
 		announce_next_takeover = !am_sync;
 		return;
 	}
 
 	/*
-	 * Set the lsn first so that when we wake backends they will release up to
-	 * this location.
+	 * Advance the synced position monotonically and broadcast the per-mode
+	 * condition variable so any waiter whose waitLSN is now covered completes
+	 * itself.  Broadcasting only when the position actually advanced keeps the
+	 * wakeup cost zero for replies that bring nothing new.
+	 *
+	 * The advance MUST precede the broadcast: a waiter woken by the broadcast
+	 * rechecks waitLSN against lsn[mode], so a broadcast before the advance
+	 * would find the old position and the waiter would re-sleep with no
+	 * further wakeup coming -- a lost wakeup.
+	 *
+	 * Releasing waiters from a position computed without SyncRepLock is safe:
+	 * lsn[mode] only ever increases, and a waiter is released only once its
+	 * waitLSN is covered by a synced position that the required number of
+	 * standbys have truly reached, regardless of which walsender advanced it.
+	 * A walsender that computes a position and finds itself in the sync set
+	 * always reaches the broadcast below, so its value is never lost.
 	 */
-	if (walsndctl->lsn[SYNC_REP_WAIT_WRITE] < writePtr)
+	if (pg_atomic_read_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_WRITE]) < writePtr)
 	{
-		walsndctl->lsn[SYNC_REP_WAIT_WRITE] = writePtr;
-		numwrite = SyncRepWakeQueue(false, SYNC_REP_WAIT_WRITE);
+		pg_atomic_monotonic_advance_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_WRITE],
+										writePtr);
+		SyncRepWakeupRelease(SYNC_REP_WAIT_WRITE, writePtr);
 	}
-	if (walsndctl->lsn[SYNC_REP_WAIT_FLUSH] < flushPtr)
+	if (pg_atomic_read_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_FLUSH]) < flushPtr)
 	{
-		walsndctl->lsn[SYNC_REP_WAIT_FLUSH] = flushPtr;
-		numflush = SyncRepWakeQueue(false, SYNC_REP_WAIT_FLUSH);
+		pg_atomic_monotonic_advance_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_FLUSH],
+										flushPtr);
+		SyncRepWakeupRelease(SYNC_REP_WAIT_FLUSH, flushPtr);
 	}
-	if (walsndctl->lsn[SYNC_REP_WAIT_APPLY] < applyPtr)
+	if (pg_atomic_read_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_APPLY]) < applyPtr)
 	{
-		walsndctl->lsn[SYNC_REP_WAIT_APPLY] = applyPtr;
-		numapply = SyncRepWakeQueue(false, SYNC_REP_WAIT_APPLY);
+		pg_atomic_monotonic_advance_u64(&WalSndCtl->lsn[SYNC_REP_WAIT_APPLY],
+										applyPtr);
+		SyncRepWakeupRelease(SYNC_REP_WAIT_APPLY, applyPtr);
 	}
 
-	LWLockRelease(SyncRepLock);
-
-	elog(DEBUG3, "released %d procs up to write %X/%X, %d procs up to flush %X/%X, %d procs up to apply %X/%X",
-		 numwrite, LSN_FORMAT_ARGS(writePtr),
-		 numflush, LSN_FORMAT_ARGS(flushPtr),
-		 numapply, LSN_FORMAT_ARGS(applyPtr));
+	elog(DEBUG3, "released waiters up to write %X/%X, flush %X/%X, apply %X/%X",
+		 LSN_FORMAT_ARGS(writePtr),
+		 LSN_FORMAT_ARGS(flushPtr),
+		 LSN_FORMAT_ARGS(applyPtr));
 }
 
 /*
@@ -896,64 +989,6 @@ SyncRepGetStandbyPriority(void)
 }
 
 /*
- * Walk the specified queue from head.  Set the state of any backends that
- * need to be woken, remove them from the queue, and then wake them.
- * Pass all = true to wake whole queue; otherwise, just wake up to
- * the walsender's LSN.
- *
- * The caller must hold SyncRepLock in exclusive mode.
- */
-static int
-SyncRepWakeQueue(bool all, int mode)
-{
-	volatile WalSndCtlData *walsndctl = WalSndCtl;
-	int			numprocs = 0;
-	dlist_mutable_iter iter;
-
-	Assert(mode >= 0 && mode < NUM_SYNC_REP_WAIT_MODE);
-	Assert(LWLockHeldByMeInMode(SyncRepLock, LW_EXCLUSIVE));
-	Assert(SyncRepQueueIsOrderedByLSN(mode));
-
-	dlist_foreach_modify(iter, &WalSndCtl->SyncRepQueue[mode])
-	{
-		PGPROC	   *proc = dlist_container(PGPROC, syncRepLinks, iter.cur);
-
-		/*
-		 * Assume the queue is ordered by LSN
-		 */
-		if (!all && walsndctl->lsn[mode] < proc->waitLSN)
-			return numprocs;
-
-		/*
-		 * Remove from queue.
-		 */
-		dlist_delete_thoroughly(&proc->syncRepLinks);
-
-		/*
-		 * SyncRepWaitForLSN() reads syncRepState without holding the lock, so
-		 * make sure that it sees the queue link being removed before the
-		 * syncRepState change.
-		 */
-		pg_write_barrier();
-
-		/*
-		 * Set state to complete; see SyncRepWaitForLSN() for discussion of
-		 * the various states.
-		 */
-		proc->syncRepState = SYNC_REP_WAIT_COMPLETE;
-
-		/*
-		 * Wake only when we have set state and removed from queue.
-		 */
-		SetLatch(&(proc->procLatch));
-
-		numprocs++;
-	}
-
-	return numprocs;
-}
-
-/*
  * The checkpointer calls this as needed to update the shared
  * sync_standbys_status flag, so that backends don't remain permanently wedged
  * if synchronous_standby_names is unset.  It's safe to check the current value
@@ -968,85 +1003,56 @@ SyncRepUpdateSyncStandbysDefined(void)
 	if (sync_standbys_defined !=
 		((WalSndCtl->sync_standbys_status & SYNC_STANDBY_DEFINED) != 0))
 	{
+		/*
+		 * If synchronous_standby_names has been reset to empty, it's futile
+		 * for backends to continue waiting.  Remember to wake them after we
+		 * have flipped the status: a waiter rechecks and completes once it
+		 * sees SYNC_STANDBY_DEFINED cleared.
+		 */
+		bool		wake_waiters = !sync_standbys_defined;
+
 		LWLockAcquire(SyncRepLock, LW_EXCLUSIVE);
 
 		/*
-		 * If synchronous_standby_names has been reset to empty, it's futile
-		 * for backends to continue waiting.  Since the user no longer wants
-		 * synchronous replication, we'd better wake them up.
-		 */
-		if (!sync_standbys_defined)
-		{
-			int			i;
-
-			for (i = 0; i < NUM_SYNC_REP_WAIT_MODE; i++)
-				SyncRepWakeQueue(true, i);
-		}
-
-		/*
-		 * Only allow people to join the queue when there are synchronous
-		 * standbys defined.  Without this interlock, there's a race
-		 * condition: we might wake up all the current waiters; then, some
-		 * backend that hasn't yet reloaded its config might go to sleep on
-		 * the queue (and never wake up).  This prevents that.
+		 * Only consider sync rep active when standbys are defined.  Backends
+		 * check this flag (locklessly) before waiting, so updating it under
+		 * the lock prevents the race where a backend that hasn't reloaded its
+		 * config would otherwise wait with no sync standby to release it.
 		 */
 		WalSndCtl->sync_standbys_status = SYNC_STANDBY_INIT |
 			(sync_standbys_defined ? SYNC_STANDBY_DEFINED : 0);
 
 		LWLockRelease(SyncRepLock);
+
+		if (wake_waiters)
+		{
+			int			i;
+
+			for (i = 0; i < NUM_SYNC_REP_WAIT_MODE; i++)
+				SyncRepWakeupRelease(i, InvalidXLogRecPtr);
+		}
 	}
 	else if ((WalSndCtl->sync_standbys_status & SYNC_STANDBY_INIT) == 0)
 	{
 		LWLockAcquire(SyncRepLock, LW_EXCLUSIVE);
 
 		/*
-		 * Note that there is no need to wake up the queues here.  We would
-		 * reach this path only if SyncStandbysDefined() returns false, or it
-		 * would mean that some backends are waiting with the GUC set.  See
-		 * SyncRepWaitForLSN().
+		 * There is no need to wake waiters here: we only reach this path when
+		 * SyncStandbysDefined() returns false, so no backend should be
+		 * waiting.  See SyncRepWaitForLSN().
 		 */
 		Assert(!SyncStandbysDefined());
 
 		/*
-		 * Even if there is no sync standby defined, let the readers of this
-		 * information know that the sync standby data has been initialized.
-		 * This can just be done once, hence the previous check on
-		 * SYNC_STANDBY_INIT to avoid useless work.
+		 * Even with no sync standby defined, let readers know the sync
+		 * standby data has been initialized.  Done once, hence the previous
+		 * check on SYNC_STANDBY_INIT to avoid useless work.
 		 */
 		WalSndCtl->sync_standbys_status |= SYNC_STANDBY_INIT;
 
 		LWLockRelease(SyncRepLock);
 	}
 }
-
-#ifdef USE_ASSERT_CHECKING
-static bool
-SyncRepQueueIsOrderedByLSN(int mode)
-{
-	XLogRecPtr	lastLSN;
-	dlist_iter	iter;
-
-	Assert(mode >= 0 && mode < NUM_SYNC_REP_WAIT_MODE);
-
-	lastLSN = 0;
-
-	dlist_foreach(iter, &WalSndCtl->SyncRepQueue[mode])
-	{
-		PGPROC	   *proc = dlist_container(PGPROC, syncRepLinks, iter.cur);
-
-		/*
-		 * Check the queue is ordered by LSN and that multiple procs don't
-		 * have matching LSNs
-		 */
-		if (proc->waitLSN <= lastLSN)
-			return false;
-
-		lastLSN = proc->waitLSN;
-	}
-
-	return true;
-}
-#endif
 
 /*
  * ===========================================================

@@ -1,0 +1,32 @@
+# clang-tidy configuration for the sync-rep wakeup-redesign work.
+#
+# Focus on checks that matter for concurrent shared-memory C code (the sharded
+# wakeup path): bugs, portability/UB, security, and performance.  Noisy checks
+# that clash with PostgreSQL's macro-heavy C style are disabled.
+---
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  performance-*,
+  readability-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-branch-clone,
+  -cert-err34-c,
+  -cert-err58-cpp,
+  -performance-no-int-to-ptr,
+  -performance-avoid-endl,
+  -readability-magic-numbers,
+  -readability-identifier-length,
+  -readability-function-cognitive-complexity,
+  -readability-else-after-return,
+  -readability-braces-around-statements,
+  -readability-isolate-declaration,
+  -readability-redundant-access-specifiers,
+WarningsAsErrors: ''
+# Only lint our own changed headers, not the whole include tree.
+HeaderFilterRegex: '/replication/|/storage/proc\.h$|/storage/condition_variable\.h$'
+FormatStyle: none
+...
